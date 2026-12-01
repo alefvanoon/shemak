@@ -1,0 +1,26 @@
+services:
+  bot:
+    build:
+      context: .
+    image: pgu-food-reserver-bot:0.2.1
+    restart: unless-stopped
+    init: true
+    read_only: true
+    user: "10001:10001"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      FOOD_BOT_TOKEN: ${FOOD_BOT_TOKEN:?Set FOOD_BOT_TOKEN in .env}
+      FOOD_BOT_ENCRYPTION_KEY: ${FOOD_BOT_ENCRYPTION_KEY:?Set FOOD_BOT_ENCRYPTION_KEY in .env}
+      FOOD_BOT_RETRY_SECONDS: ${FOOD_BOT_RETRY_SECONDS:-600}
+      FOOD_BOT_DB: /data/food-bot.sqlite3
+    volumes:
+      - bot_data:/data
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=32m
+    stop_grace_period: 35s
+
+volumes:
+  bot_data:

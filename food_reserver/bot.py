@@ -1,0 +1,479 @@
+"""Private-chat Telegram bot for preference-based PGU reservations."""
+
+from __future__ import annotations
+
+import logging
+import os
+import sqlite3
+import time
+from pathlib import Path
+from typing import Any
+
+import requests
+from cryptography.fernet import Fernet, InvalidToken
+
+from .client import AuthenticationError, PGUClient, PGUError, ReservationUncertain, TwoFactorRequired
+
+LOG = logging.getLogger(__name__)
+
+
+class BotStore:
+    def __init__(self, path: str, encryption_key: str) -> None:
+        self.cipher = Fernet(encryption_key.encode())
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
+        self.db = sqlite3.connect(path)
+        os.chmod(path, 0o600)
+        self.db.row_factory = sqlite3.Row
+        self.db.execute("PRAGMA journal_mode=WAL")
+        self.db.executescript("""
+            CREATE TABLE IF NOT EXISTS users (
+                chat_id INTEGER PRIMARY KEY, username BLOB, password BLOB,
+                paused INTEGER NOT NULL DEFAULT 1,
+                max_price INTEGER NOT NULL DEFAULT 0,
+                week_offset INTEGER NOT NULL DEFAULT 1,
+                meal_id INTEGER NOT NULL DEFAULT 2,
+                last_error TEXT NOT NULL DEFAULT ''
+            );
+            CREATE TABLE IF NOT EXISTS foods (
+                food_id INTEGER PRIMARY KEY, name TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS preferences (
+                chat_id INTEGER NOT NULL, food_id INTEGER NOT NULL,
+                priority INTEGER NOT NULL,
+                PRIMARY KEY (chat_id, food_id)
+            );
+            CREATE TABLE IF NOT EXISTS metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        """)
+        self.db.commit()
+
+    def update_offset(self) -> int:
+        row = self.db.execute("SELECT value FROM metadata WHERE key='telegram_offset'").fetchone()
+        return int(row[0]) if row else 0
+
+    def save_update_offset(self, offset: int) -> None:
+        with self.db:
+            self.db.execute("INSERT INTO metadata(key,value) VALUES ('telegram_offset',?) "
+                            "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (str(offset),))
+
+    def ensure(self, chat: int) -> None:
+        with self.db:
+            self.db.execute("INSERT OR IGNORE INTO users(chat_id) VALUES (?)", (chat,))
+
+    def account(self, chat: int) -> tuple[str, str] | None:
+        row = self.db.execute("SELECT username,password FROM users WHERE chat_id=?", (chat,)).fetchone()
+        if not row or not row["username"] or not row["password"]:
+            return None
+        try:
+            return (self.cipher.decrypt(row["username"]).decode(),
+                    self.cipher.decrypt(row["password"]).decode())
+        except InvalidToken as exc:
+            raise RuntimeError("credential encryption key does not match the database") from exc
+
+    def save_account(self, chat: int, username: str, password: str) -> None:
+        self.ensure(chat)
+        with self.db:
+            self.db.execute("UPDATE users SET username=?,password=?,paused=1,last_error='' WHERE chat_id=?",
+                            (self.cipher.encrypt(username.encode()), self.cipher.encrypt(password.encode()), chat))
+
+    def setting(self, chat: int, **values: Any) -> None:
+        allowed = {"paused", "max_price", "week_offset", "meal_id", "last_error"}
+        if not values.keys() <= allowed:
+            raise ValueError("unsupported setting")
+        self.ensure(chat)
+        with self.db:
+            self.db.execute("UPDATE users SET " + ",".join(f"{key}=?" for key in values) + " WHERE chat_id=?",
+                            (*values.values(), chat))
+
+    def user(self, chat: int) -> sqlite3.Row:
+        self.ensure(chat)
+        return self.db.execute("SELECT * FROM users WHERE chat_id=?", (chat,)).fetchone()
+
+    def active_users(self) -> list[int]:
+        return [r[0] for r in self.db.execute(
+            "SELECT chat_id FROM users WHERE paused=0 AND username IS NOT NULL AND password IS NOT NULL")]
+
+    def catalog(self, days: list[dict[str, Any]]) -> None:
+        with self.db:
+            for day in days:
+                for meal in day.get("Meals", []):
+                    for food in meal.get("FoodMenu", []):
+                        if isinstance(food.get("FoodId"), int) and food.get("FoodName"):
+                            self.db.execute("INSERT INTO foods(food_id,name) VALUES (?,?) "
+                                            "ON CONFLICT(food_id) DO UPDATE SET name=excluded.name",
+                                            (food["FoodId"], food["FoodName"]))
+
+    def foods(self) -> list[sqlite3.Row]:
+        return list(self.db.execute("SELECT food_id,name FROM foods ORDER BY name,food_id"))
+
+    def preferences(self, chat: int) -> list[sqlite3.Row]:
+        return list(self.db.execute("SELECT p.food_id,f.name FROM preferences p "
+                                    "JOIN foods f ON f.food_id=p.food_id WHERE p.chat_id=? "
+                                    "ORDER BY p.priority,p.food_id", (chat,)))
+
+    def toggle(self, chat: int, food_id: int) -> None:
+        if not self.db.execute("SELECT 1 FROM foods WHERE food_id=?", (food_id,)).fetchone():
+            return
+        with self.db:
+            if self.db.execute("SELECT 1 FROM preferences WHERE chat_id=? AND food_id=?", (chat, food_id)).fetchone():
+                self.db.execute("DELETE FROM preferences WHERE chat_id=? AND food_id=?", (chat, food_id))
+            else:
+                row = self.db.execute("SELECT COALESCE(MAX(priority),0)+1 FROM preferences WHERE chat_id=?", (chat,)).fetchone()
+                self.db.execute("INSERT INTO preferences VALUES (?,?,?)", (chat, food_id, row[0]))
+
+    def move(self, chat: int, food_id: int, direction: int) -> None:
+        ranks = [r[0] for r in self.db.execute("SELECT food_id FROM preferences WHERE chat_id=? ORDER BY priority,food_id", (chat,))]
+        if food_id not in ranks:
+            return
+        index = ranks.index(food_id)
+        other = index + direction
+        if not 0 <= other < len(ranks):
+            return
+        ranks[index], ranks[other] = ranks[other], ranks[index]
+        with self.db:
+            for position, fid in enumerate(ranks, 1):
+                self.db.execute("UPDATE preferences SET priority=? WHERE chat_id=? AND food_id=?", (position, chat, fid))
+
+    def forget(self, chat: int) -> None:
+        with self.db:
+            self.db.execute("DELETE FROM preferences WHERE chat_id=?", (chat,))
+            self.db.execute("DELETE FROM users WHERE chat_id=?", (chat,))
+
+
+class Telegram:
+    def __init__(self, token: str) -> None:
+        self.url = f"https://api.telegram.org/bot{token}/"
+        self.session = requests.Session()
+
+    def call(self, method: str, **params: Any) -> Any:
+        response = self.session.post(self.url + method, json=params, timeout=40)
+        response.raise_for_status()
+        data = response.json()
+        if not data.get("ok"):
+            raise RuntimeError(f"Telegram {method} failed: {data.get('description', 'unknown error')}")
+        return data.get("result")
+
+    def send(self, chat: int, text: str, keyboard: list[list[dict[str, str]]] | None = None) -> None:
+        kwargs: dict[str, Any] = {"chat_id": chat, "text": text}
+        if keyboard is not None:
+            kwargs["reply_markup"] = {"inline_keyboard": keyboard}
+        self.call("sendMessage", **kwargs)
+
+
+class ReservationBot:
+    def __init__(self, store: BotStore, telegram: Telegram, retry_seconds: int = 600) -> None:
+        self.store, self.telegram = store, telegram
+        self.retry_seconds = retry_seconds
+        self.stage: dict[int, str] = {}
+        self.pending: dict[int, tuple[str, str, PGUClient]] = {}
+        self.clients: dict[int, PGUClient] = {}
+
+    def _delete(self, chat: int, message_id: int) -> None:
+        try:
+            self.telegram.call("deleteMessage", chat_id=chat, message_id=message_id)
+        except Exception:
+            LOG.warning("Could not delete a credential message for chat %s", chat)
+
+    def _client(self, chat: int) -> PGUClient:
+        if chat in self.clients:
+            return self.clients[chat]
+        account = self.store.account(chat)
+        if not account:
+            raise AuthenticationError("set an account with /account")
+        client = PGUClient()
+        try:
+            client.login(*account)
+        except TwoFactorRequired:
+            self.pending[chat] = (account[0], account[1], client)
+            self.stage[chat] = "otp"
+            raise
+        self.clients[chat] = client
+        return client
+
+    def _finish_account(self, chat: int, username: str, password: str, client: PGUClient) -> None:
+        self.store.save_account(chat, username, password)
+        self.clients[chat] = client
+        self.pending.pop(chat, None)
+        self.stage.pop(chat, None)
+        self.refresh_catalog(chat)
+        self.telegram.send(chat, "Account connected. Choose wanted foods with /foods, set /limit, then /resume.")
+
+    def refresh_catalog(self, chat: int) -> None:
+        client = self._client(chat)
+        self.store.catalog(client.get_week(0))
+        self.store.catalog(client.get_week(1))
+
+    def foods_page(self, chat: int, page: int = 0) -> None:
+        foods = self.store.foods()
+        chosen = {r["food_id"]: i + 1 for i, r in enumerate(self.store.preferences(chat))}
+        page = min(max(page, 0), max(0, (len(foods) - 1) // 8))
+        rows = foods[page * 8:(page + 1) * 8]
+        if not foods:
+            self.telegram.send(chat, "No food has been seen yet. Connect an account with /account.")
+            return
+        keyboard = [[{"text": f"{chosen.get(r['food_id'], '○')}. {r['name'][:43]}",
+                      "callback_data": f"t:{r['food_id']}:{page}"}] for r in rows]
+        keyboard.append([{"text": "◀", "callback_data": f"p:{max(0,page-1)}"},
+                         {"text": f"{page+1}/{(len(foods)-1)//8+1}", "callback_data": "noop"},
+                         {"text": "▶", "callback_data": f"p:{min((len(foods)-1)//8,page+1)}"}])
+        self.telegram.send(chat, "Tap only foods you want. Selected foods are tried in priority order.\n"
+                           "Unselected foods will never be reserved. Use /priority to reorder.", keyboard)
+
+    def priority_page(self, chat: int) -> None:
+        chosen = self.store.preferences(chat)
+        if not chosen:
+            self.telegram.send(chat, "No wanted foods selected. Use /foods.")
+            return
+        keyboard = [[{"text": "↑", "callback_data": f"u:{r['food_id']}"},
+                     {"text": f"{i+1}. {r['name'][:38]}", "callback_data": "noop"},
+                     {"text": "↓", "callback_data": f"d:{r['food_id']}"}]
+                    for i, r in enumerate(chosen)]
+        self.telegram.send(chat, "First available wanted food wins for each day and meal.", keyboard)
+
+    def handle(self, update: dict[str, Any]) -> None:
+        if "callback_query" in update:
+            query = update["callback_query"]
+            chat_obj = query.get("message", {}).get("chat", {})
+            if chat_obj.get("type") != "private":
+                return
+            chat = chat_obj["id"]
+            self.telegram.call("answerCallbackQuery", callback_query_id=query["id"])
+            value = query.get("data", "")
+            try:
+                kind, fid, *rest = value.split(":")
+                if kind == "t":
+                    self.store.toggle(chat, int(fid))
+                    self.foods_page(chat, int(rest[0]))
+                elif kind == "p":
+                    self.foods_page(chat, int(fid))
+                elif kind in ("u", "d"):
+                    self.store.move(chat, int(fid), -1 if kind == "u" else 1)
+                    self.priority_page(chat)
+            except (ValueError, IndexError):
+                pass
+            return
+        message = update.get("message", {})
+        chat_obj = message.get("chat", {})
+        if chat_obj.get("type") != "private":
+            return
+        chat, mid = chat_obj["id"], message["message_id"]
+        text = message.get("text", "").strip()
+        self.store.ensure(chat)
+        stage = self.stage.get(chat)
+        if stage in ("username", "password", "otp") and not text.startswith("/cancel"):
+            self._delete(chat, mid)
+            if stage == "username":
+                self.stage[chat] = "password"
+                self.pending[chat] = (text, "", PGUClient())
+                self.telegram.send(chat, "Send your PGU password. I will try to delete that message immediately.")
+            elif stage == "password":
+                username, _, client = self.pending[chat]
+                try:
+                    client.login(username, text)
+                except TwoFactorRequired:
+                    self.pending[chat] = (username, text, client)
+                    self.stage[chat] = "otp"
+                    self.telegram.send(chat, "Send the four-digit login code from PGU.")
+                except PGUError:
+                    self.stage.pop(chat, None)
+                    self.pending.pop(chat, None)
+                    self.telegram.send(chat, "Login failed. Use /account to try again.")
+                else:
+                    self._finish_account(chat, username, text, client)
+            else:
+                username, password, client = self.pending[chat]
+                try:
+                    client.submit_otp(text)
+                except TwoFactorRequired:
+                    self.telegram.send(chat, "Code rejected or expired. Use /account to start again.")
+                    self.stage.pop(chat, None)
+                    self.pending.pop(chat, None)
+                except (PGUError, ValueError):
+                    self.telegram.send(chat, "Code failed. Use /account to start again.")
+                    self.stage.pop(chat, None)
+                    self.pending.pop(chat, None)
+                else:
+                    self._finish_account(chat, username, password, client)
+            return
+        command, *args = text.split(maxsplit=1)
+        command = command.split("@")[0].lower()
+        arg = args[0].strip().lower() if args else ""
+        if command in ("/start", "/help"):
+            self.telegram.send(chat, "PGU food bot (private chat only).\n/account: connect PGU\n/foods: select wanted foods\n"
+                               "/priority: change order\n/limit 350000: max rial per meal\n/week next|current\n"
+                               "/meal lunch|dinner|breakfast\n/resume, /pause, /check, /status, /forget, /cancel")
+        elif command == "/account":
+            self.store.setting(chat, paused=1)
+            self.stage[chat] = "username"
+            self.telegram.send(chat, "Send your PGU username. Telegram bot chats are not end-to-end encrypted; "
+                               "the credentials will be encrypted in the bot database.")
+        elif command == "/cancel":
+            self.stage.pop(chat, None)
+            self.pending.pop(chat, None)
+            self.telegram.send(chat, "Account entry cancelled.")
+        elif command == "/foods":
+            if self.store.account(chat):
+                self.refresh_catalog(chat)
+            self.foods_page(chat)
+        elif command == "/priority":
+            self.priority_page(chat)
+        elif command == "/limit":
+            if not arg.isdecimal() or int(arg) <= 0:
+                self.telegram.send(chat, "Use /limit 350000 (rial per meal).")
+            else:
+                self.store.setting(chat, max_price=int(arg))
+                self.telegram.send(chat, f"Max payable price: {int(arg):,} rial per meal.")
+        elif command == "/week":
+            if arg in ("next", "current"):
+                self.store.setting(chat, week_offset=1 if arg == "next" else 0)
+                self.telegram.send(chat, f"Target week: {arg}.")
+            else:
+                self.telegram.send(chat, "Use /week next or /week current.")
+        elif command == "/meal":
+            mapping = {"breakfast": 1, "lunch": 2, "dinner": 3}
+            if arg in mapping:
+                self.store.setting(chat, meal_id=mapping[arg])
+                self.telegram.send(chat, f"Target meal: {arg}.")
+            else:
+                self.telegram.send(chat, "Use /meal breakfast, /meal lunch, or /meal dinner.")
+        elif command == "/resume":
+            user = self.store.user(chat)
+            if not self.store.account(chat) or not self.store.preferences(chat) or user["max_price"] <= 0:
+                self.telegram.send(chat, "Set /account, select wanted /foods, and set /limit first.")
+            else:
+                self.store.setting(chat, paused=0)
+                self.telegram.send(chat, "Automatic reservations enabled. I will retry every "
+                                   f"{self.retry_seconds//60} minutes and notify you of confirmed bookings.")
+        elif command == "/pause":
+            self.store.setting(chat, paused=1)
+            self.telegram.send(chat, "Automatic reservations paused.")
+        elif command == "/forget":
+            self.store.forget(chat)
+            self.clients.pop(chat, None)
+            self.pending.pop(chat, None)
+            self.stage.pop(chat, None)
+            self.telegram.send(chat, "Account and food preferences removed from the bot database.")
+        elif command == "/status":
+            user = self.store.user(chat)
+            self.telegram.send(chat, f"Account: {'connected' if self.store.account(chat) else 'missing'}\n"
+                               f"Automatic: {'paused' if user['paused'] else 'on'}\n"
+                               f"Week: {'next' if user['week_offset'] else 'current'}; meal ID: {user['meal_id']}\n"
+                               f"Wanted foods: {len(self.store.preferences(chat))}\nMax: {user['max_price']:,} rial")
+        elif command == "/check":
+            if self.store.user(chat)["paused"]:
+                self.telegram.send(chat, "Automatic reservations are paused. Use /resume to enable bookings.")
+            else:
+                self.check_user(chat)
+                self.telegram.send(chat, "Reservation attempt completed. Any confirmed booking was sent above.")
+
+    def check_user(self, chat: int) -> None:
+        user = self.store.user(chat)
+        favorites = [r["food_id"] for r in self.store.preferences(chat)]
+        if not favorites or user["max_price"] <= 0:
+            return
+        try:
+            client = self._client(chat)
+            week = client.get_week(user["week_offset"])
+            self.store.catalog(week)
+            if not week:
+                return
+            ledger = client.get_reserved_food(week[0]["DayDate"], week[-1]["DayDate"])
+            for day in week:
+                for meal in day["Meals"]:
+                    if meal.get("MealId") != user["meal_id"] or meal.get("MealState") != 0:
+                        continue
+                    date, meal_id = day["DayDate"], meal["MealId"]
+                    if meal.get("LastReserved") or any(
+                        r.get("Date") == date and r.get("MealID") == meal_id and r.get("State") in (1, 2)
+                        and not r.get("IsDeleted") for r in ledger
+                    ):
+                        continue
+                    for food_id in favorites:
+                        food = next((f for f in meal.get("FoodMenu", []) if f.get("FoodId") == food_id), None)
+                        if not food:
+                            continue
+                        halls = sorted(food.get("SelfMenu", []),
+                                       key=lambda h: h.get("Price", 10**18) - h.get("Yarane", 0))
+                        for hall in halls:
+                            payable = hall.get("Price", 10**18) - hall.get("Yarane", 0)
+                            if payable < 0 or payable > user["max_price"]:
+                                continue
+                            try:
+                                result = client.reserve_food(date, meal_id, food_id, hall["SelfId"],
+                                                             max_price_riyal=user["max_price"],
+                                                             week=user["week_offset"])
+                            except ReservationUncertain:
+                                raise
+                            except PGUError:
+                                continue
+                            if result.get("StateCode") == 0:
+                                self.telegram.send(chat, f"Confirmed: {date} {meal['MealName']} — "
+                                                   f"{food['FoodName']} at {hall['SelfName']} ({payable:,} rial).")
+                                ledger.append({"Date": date, "MealID": meal_id, "State": 2})
+                                break
+                            # The server rejected it. Recheck before another choice.
+                            fresh = client.get_reserved_food(date, date)
+                            if any(r.get("MealID") == meal_id and r.get("State") in (1, 2)
+                                   and not r.get("IsDeleted") for r in fresh):
+                                ledger.extend(fresh)
+                                break
+                        if any(r.get("Date") == date and r.get("MealID") == meal_id and
+                               r.get("State") in (1, 2) for r in ledger):
+                            break
+            self.store.setting(chat, last_error="")
+        except TwoFactorRequired:
+            self._alert(chat, "PGU requires a login code. Send the code in this private chat.")
+        except (PGUError, requests.RequestException, RuntimeError) as exc:
+            if isinstance(exc, AuthenticationError) and not isinstance(exc, TwoFactorRequired):
+                self.clients.pop(chat, None)
+            self._alert(chat, f"Reservation check paused after an error: {type(exc).__name__}. "
+                              "I will read the ledger before the next attempt.")
+
+    def _alert(self, chat: int, message: str) -> None:
+        if self.store.user(chat)["last_error"] != message:
+            self.telegram.send(chat, message)
+            self.store.setting(chat, last_error=message)
+
+    def run(self) -> None:
+        offset = self.store.update_offset()
+        next_check = 0.0
+        while True:
+            try:
+                updates = self.telegram.call("getUpdates", offset=offset, timeout=25,
+                                             allowed_updates=["message", "callback_query"])
+                for update in updates:
+                    try:
+                        self.handle(update)
+                    except Exception as exc:
+                        LOG.error("Failed to process update %s: %s", update["update_id"], type(exc).__name__)
+                        chat = update.get("message", {}).get("chat", {}).get("id")
+                        if chat:
+                            self.telegram.send(chat, "Command failed. Please try again later.")
+                    finally:
+                        offset = update["update_id"] + 1
+                        self.store.save_update_offset(offset)
+            except (requests.RequestException, RuntimeError):
+                LOG.warning("Telegram connection failed; retrying shortly")
+                time.sleep(5)
+            if time.monotonic() >= next_check:
+                for chat in self.store.active_users():
+                    try:
+                        if chat not in self.pending:
+                            self.check_user(chat)
+                    except Exception as exc:
+                        LOG.error("Unexpected check failure for chat %s: %s", chat, type(exc).__name__)
+                next_check = time.monotonic() + self.retry_seconds
+
+
+def main() -> None:
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    token = os.environ["FOOD_BOT_TOKEN"]
+    key = os.environ["FOOD_BOT_ENCRYPTION_KEY"]
+    interval = int(os.getenv("FOOD_BOT_RETRY_SECONDS", "600"))
+    if interval < 60:
+        raise ValueError("retry interval must be at least 60 seconds")
+    store = BotStore(os.getenv("FOOD_BOT_DB", "food-bot.sqlite3"), key)
+    ReservationBot(store, Telegram(token), interval).run()
+
+
+if __name__ == "__main__":
+    main()
