@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 import sqlite3
-import time
+from collections import deque
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
+from aiogram import Bot, Dispatcher
+from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 import requests
 from cryptography.fernet import Fernet, InvalidToken
 
@@ -69,15 +72,6 @@ class BotStore:
                 LEFT JOIN users ON users.chat_id=legacy.chat_id
             """)
             self.db.execute("DROP TABLE preferences_legacy")
-
-    def update_offset(self) -> int:
-        row = self.db.execute("SELECT value FROM metadata WHERE key='telegram_offset'").fetchone()
-        return int(row[0]) if row else 0
-
-    def save_update_offset(self, offset: int) -> None:
-        with self.db:
-            self.db.execute("INSERT INTO metadata(key,value) VALUES ('telegram_offset',?) "
-                            "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (str(offset),))
 
     def ensure(self, chat: int) -> None:
         with self.db:
@@ -187,36 +181,95 @@ class BotStore:
             self.db.execute("DELETE FROM users WHERE chat_id=?", (chat,))
 
 
-class Telegram:
-    def __init__(self, token: str) -> None:
-        self.url = f"https://api.telegram.org/bot{token}/"
-        self.session = requests.Session()
+class AiogramTelegram:
+    """Queue synchronous bot actions for delivery through aiogram's async Bot API."""
 
-    def call(self, method: str, **params: Any) -> Any:
-        response = self.session.post(self.url + method, json=params, timeout=40)
-        response.raise_for_status()
-        data = response.json()
-        if not data.get("ok"):
-            raise RuntimeError(f"Telegram {method} failed: {data.get('description', 'unknown error')}")
-        return data.get("result")
+    def __init__(self, token: str) -> None:
+        self.token = token
+        self.actions: deque[tuple[str, dict[str, Any], Callable[[], None] | None]] = deque()
+        self.predeleted_messages: set[tuple[int, int]] = set()
+        self.preanswered_callbacks: set[str] = set()
+
+    def call(self, method: str, **params: Any) -> None:
+        if method == "deleteMessage":
+            key = (params["chat_id"], params["message_id"])
+            if key in self.predeleted_messages:
+                self.predeleted_messages.remove(key)
+                return
+        if method == "answerCallbackQuery":
+            callback_id = params["callback_query_id"]
+            if callback_id in self.preanswered_callbacks:
+                self.preanswered_callbacks.remove(callback_id)
+                return
+        if method not in ("deleteMessage", "answerCallbackQuery"):
+            raise ValueError(f"unsupported Telegram method: {method}")
+        self.actions.append((method, params, None))
 
     def send(self, chat: int, text: str, keyboard: list[list[dict[str, str]]] | None = None) -> None:
-        kwargs: dict[str, Any] = {"chat_id": chat, "text": text}
+        params: dict[str, Any] = {"chat_id": chat, "text": text}
         if keyboard is not None:
-            kwargs["reply_markup"] = {"inline_keyboard": keyboard}
-        self.call("sendMessage", **kwargs)
+            params["reply_markup"] = keyboard
+        self.actions.append(("sendMessage", params, None))
 
+    def send_after(self, chat: int, text: str, on_success: Callable[[], None]) -> None:
+        self.actions.append(("sendMessage", {"chat_id": chat, "text": text}, on_success))
+
+    async def delete_before_handling(self, bot: Bot, chat: int, message_id: int) -> None:
+        try:
+            await bot.delete_message(chat_id=chat, message_id=message_id)
+        except Exception:
+            LOG.warning("Could not delete a credential message for chat %s", chat)
+        self.predeleted_messages.add((chat, message_id))
+
+    async def answer_before_handling(self, bot: Bot, callback_id: str) -> None:
+        await bot.answer_callback_query(callback_query_id=callback_id)
+        self.preanswered_callbacks.add(callback_id)
+
+    async def flush(self, bot: Bot) -> None:
+        pending: list[tuple[str, dict[str, Any], Callable[[], None] | None]] = []
+        while self.actions:
+            action = self.actions.popleft()
+            method, params, on_success = action
+            try:
+                if method == "sendMessage":
+                    send_params = dict(params)
+                    markup = send_params.get("reply_markup")
+                    if markup is not None:
+                        send_params["reply_markup"] = InlineKeyboardMarkup(
+                            inline_keyboard=[
+                                [InlineKeyboardButton(**button) for button in row]
+                                for row in markup
+                            ]
+                        )
+                    await bot.send_message(**send_params)
+                elif method == "deleteMessage":
+                    await bot.delete_message(**params)
+                elif method == "answerCallbackQuery":
+                    await bot.answer_callback_query(**params)
+            except Exception as exc:
+                pending.append(action)
+                LOG.warning("Telegram %s failed for chat %s (%s); retaining it for retry",
+                            method, params.get("chat_id", "unknown"), type(exc).__name__)
+                continue
+            if on_success is not None:
+                try:
+                    on_success()
+                except Exception as exc:
+                    LOG.error("Could not record Telegram delivery state (%s)", type(exc).__name__)
+        self.actions.extendleft(reversed(pending))
 
 class ReservationBot:
     MEALS = {"breakfast": 1, "lunch": 2, "dinner": 3}
     MEAL_NAMES = {value: key for key, value in MEALS.items()}
 
-    def __init__(self, store: BotStore, telegram: Telegram, retry_seconds: int = 600) -> None:
+    def __init__(self, store: BotStore, telegram: AiogramTelegram, retry_seconds: int = 600) -> None:
         self.store, self.telegram = store, telegram
         self.retry_seconds = retry_seconds
         self.stage: dict[int, str] = {}
         self.pending: dict[int, tuple[str, str, PGUClient]] = {}
         self.clients: dict[int, PGUClient] = {}
+        self._pending_alerts: set[tuple[int, str]] = set()
+        self._action_lock = asyncio.Lock()
 
     def _delete(self, chat: int, message_id: int) -> None:
         try:
@@ -297,47 +350,58 @@ class ReservationBot:
         return None
 
     def handle(self, update: dict[str, Any]) -> None:
+        """Compatibility entry point for callers with raw Telegram update dictionaries."""
         if "callback_query" in update:
             query = update["callback_query"]
             chat_obj = query.get("message", {}).get("chat", {})
             if chat_obj.get("type") != "private":
                 return
-            chat = chat_obj["id"]
-            self.telegram.call("answerCallbackQuery", callback_query_id=query["id"])
-            value = query.get("data", "")
-            parts = value.split(":")
-            kind = parts[0]
-            expected_lengths = {"t": 4, "p": 3, "u": 3, "d": 3}
-            if kind in expected_lengths and len(parts) != expected_lengths[kind]:
-                self.telegram.send(chat, "That menu is outdated. Reopen it with /foods <meal> or /priority <meal>.")
-                return
-            try:
-                if kind == "t":
-                    meal_id, food_id, page = map(int, parts[1:])
-                    if meal_id not in self.MEAL_NAMES:
-                        return
-                    self.store.toggle(chat, meal_id, food_id)
-                    self.foods_page(chat, meal_id, page)
-                elif kind == "p":
-                    meal_id, page = map(int, parts[1:])
-                    if meal_id not in self.MEAL_NAMES:
-                        return
-                    self.foods_page(chat, meal_id, page)
-                elif kind in ("u", "d"):
-                    meal_id, food_id = map(int, parts[1:])
-                    if meal_id not in self.MEAL_NAMES:
-                        return
-                    self.store.move(chat, meal_id, food_id, -1 if kind == "u" else 1)
-                    self.priority_page(chat, meal_id)
-            except (ValueError, IndexError):
-                pass
+            self._handle_callback(chat_obj["id"], query["id"], query.get("data", ""))
             return
         message = update.get("message", {})
         chat_obj = message.get("chat", {})
         if chat_obj.get("type") != "private":
             return
-        chat, mid = chat_obj["id"], message["message_id"]
-        text = message.get("text", "").strip()
+        self._handle_message(chat_obj["id"], message["message_id"], message.get("text", "").strip())
+
+    def handle_message(self, message: Message) -> None:
+        if message.chat.type == "private":
+            self._handle_message(message.chat.id, message.message_id, message.text.strip() if message.text else "")
+
+    def handle_callback(self, query: CallbackQuery) -> None:
+        if query.message is not None and query.message.chat.type == "private":
+            self._handle_callback(query.message.chat.id, query.id, query.data or "")
+
+    def _handle_callback(self, chat: int, query_id: str, value: str) -> None:
+        self.telegram.call("answerCallbackQuery", callback_query_id=query_id)
+        parts = value.split(":")
+        kind = parts[0]
+        expected_lengths = {"t": 4, "p": 3, "u": 3, "d": 3}
+        if kind in expected_lengths and len(parts) != expected_lengths[kind]:
+            self.telegram.send(chat, "That menu is outdated. Reopen it with /foods <meal> or /priority <meal>.")
+            return
+        try:
+            if kind == "t":
+                meal_id, food_id, page = map(int, parts[1:])
+                if meal_id not in self.MEAL_NAMES:
+                    return
+                self.store.toggle(chat, meal_id, food_id)
+                self.foods_page(chat, meal_id, page)
+            elif kind == "p":
+                meal_id, page = map(int, parts[1:])
+                if meal_id not in self.MEAL_NAMES:
+                    return
+                self.foods_page(chat, meal_id, page)
+            elif kind in ("u", "d"):
+                meal_id, food_id = map(int, parts[1:])
+                if meal_id not in self.MEAL_NAMES:
+                    return
+                self.store.move(chat, meal_id, food_id, -1 if kind == "u" else 1)
+                self.priority_page(chat, meal_id)
+        except (ValueError, IndexError):
+            pass
+
+    def _handle_message(self, chat: int, mid: int, text: str) -> None:
         self.store.ensure(chat)
         stage = self.stage.get(chat)
         if stage in ("username", "password", "otp") and not text.startswith("/cancel"):
@@ -540,39 +604,96 @@ class ReservationBot:
                               "I will read the ledger before the next attempt.")
 
     def _alert(self, chat: int, message: str) -> None:
-        if self.store.user(chat)["last_error"] != message:
+        key = (chat, message)
+        if self.store.user(chat)["last_error"] == message or key in self._pending_alerts:
+            return
+        self._pending_alerts.add(key)
+
+        def mark_delivered() -> None:
+            try:
+                exists = self.store.db.execute("SELECT 1 FROM users WHERE chat_id=?", (chat,)).fetchone()
+                if exists:
+                    self.store.setting(chat, last_error=message)
+            finally:
+                self._pending_alerts.discard(key)
+
+        send_after = getattr(self.telegram, "send_after", None)
+        if send_after is None:
             self.telegram.send(chat, message)
             self.store.setting(chat, last_error=message)
+            self._pending_alerts.discard(key)
+        else:
+            send_after(chat, message, mark_delivered)
 
-    def run(self) -> None:
-        offset = self.store.update_offset()
-        next_check = 0.0
+    async def _reservation_loop(self, bot: Bot) -> None:
         while True:
             try:
-                updates = self.telegram.call("getUpdates", offset=offset, timeout=25,
-                                             allowed_updates=["message", "callback_query"])
-                for update in updates:
+                active_chats = self.store.active_users()
+            except Exception as exc:
+                LOG.error("Could not list active users (%s); retrying next cycle", type(exc).__name__)
+                active_chats = []
+            for chat in active_chats:
+                async with self._action_lock:
                     try:
-                        self.handle(update)
-                    except Exception as exc:
-                        LOG.error("Failed to process update %s: %s", update["update_id"], type(exc).__name__)
-                        chat = update.get("message", {}).get("chat", {}).get("id")
-                        if chat:
-                            self.telegram.send(chat, "Command failed. Please try again later.")
-                    finally:
-                        offset = update["update_id"] + 1
-                        self.store.save_update_offset(offset)
-            except (requests.RequestException, RuntimeError):
-                LOG.warning("Telegram connection failed; retrying shortly")
-                time.sleep(5)
-            if time.monotonic() >= next_check:
-                for chat in self.store.active_users():
-                    try:
-                        if chat not in self.pending:
+                        user = self.store.user(chat)
+                        eligible = (not user["paused"] and user["username"] is not None
+                                    and user["password"] is not None and chat not in self.pending)
+                        if eligible:
                             self.check_user(chat)
                     except Exception as exc:
                         LOG.error("Unexpected check failure for chat %s: %s", chat, type(exc).__name__)
-                next_check = time.monotonic() + self.retry_seconds
+                    await self.telegram.flush(bot)
+            async with self._action_lock:
+                await self.telegram.flush(bot)
+            await asyncio.sleep(self.retry_seconds)
+
+    async def run(self) -> None:
+        bot = Bot(self.telegram.token)
+        dispatcher = Dispatcher()
+
+        @dispatcher.message()
+        async def on_message(message: Message, bot: Bot) -> None:
+            if message.chat.type != "private":
+                return
+            async with self._action_lock:
+                text = message.text.strip() if message.text else ""
+                if self.stage.get(message.chat.id) in ("username", "password", "otp") and not text.startswith("/cancel"):
+                    await self.telegram.delete_before_handling(bot, message.chat.id, message.message_id)
+                try:
+                    self.handle_message(message)
+                except Exception as exc:
+                    LOG.error("Failed to process message %s: %s", message.message_id, type(exc).__name__)
+                    self.telegram.send(message.chat.id, "Command failed. Please try again later.")
+                await self.telegram.flush(bot)
+
+        @dispatcher.callback_query()
+        async def on_callback(query: CallbackQuery, bot: Bot) -> None:
+            if query.message is None or query.message.chat.type != "private":
+                return
+            async with self._action_lock:
+                try:
+                    await self.telegram.answer_before_handling(bot, query.id)
+                    self.handle_callback(query)
+                except Exception as exc:
+                    LOG.error("Failed to process callback %s: %s", query.id, type(exc).__name__)
+                await self.telegram.flush(bot)
+
+        reservation_task = asyncio.create_task(self._reservation_loop(bot))
+        try:
+            await dispatcher.start_polling(
+                bot,
+                allowed_updates=dispatcher.resolve_used_update_types(),
+                handle_as_tasks=False,
+                close_bot_session=False,
+            )
+        finally:
+            reservation_task.cancel()
+            try:
+                await reservation_task
+            except asyncio.CancelledError:
+                pass
+            finally:
+                await bot.session.close()
 
 
 def main() -> None:
@@ -583,7 +704,7 @@ def main() -> None:
     if interval < 60:
         raise ValueError("retry interval must be at least 60 seconds")
     store = BotStore(os.getenv("FOOD_BOT_DB", "food-bot.sqlite3"), key)
-    ReservationBot(store, Telegram(token), interval).run()
+    asyncio.run(ReservationBot(store, AiogramTelegram(token), interval).run())
 
 
 if __name__ == "__main__":

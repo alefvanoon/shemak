@@ -12,4 +12,4 @@ build/
 dist/
 *.egg-info/
 tests/
-pgu-food-reserver-*/
+shemak-*/

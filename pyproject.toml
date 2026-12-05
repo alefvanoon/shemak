@@ -3,11 +3,11 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "pgu-food-reserver"
+name = "shemak"
 version = "0.2.1"
 description = "PGU food API client and preference-based Telegram reservation bot"
 requires-python = ">=3.10"
-dependencies = ["requests>=2.28", "cryptography>=41"]
+dependencies = ["requests>=2.28", "cryptography>=41", "aiogram>=3,<4"]
 
 [project.scripts]
 food-reserver-bot = "food_reserver.bot:main"
