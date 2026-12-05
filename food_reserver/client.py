@@ -61,6 +61,54 @@ class _ModelParser(HTMLParser):
             self.parts.append(data)
 
 
+class _FormPostParser(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__()
+        self.in_title = False
+        self.title_parts: list[str] = []
+        self.script_sources: list[str] = []
+        self.forms: list[dict[str, Any]] = []
+        self.current_form: dict[str, Any] | None = None
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        values = dict(attrs)
+        if tag == "title":
+            self.in_title = True
+        elif tag == "script" and values.get("src"):
+            self.script_sources.append(values["src"] or "")
+        elif tag == "form":
+            form = {
+                "method": (values.get("method") or "get").lower(),
+                "action": values.get("action") or "",
+                "fields": {},
+            }
+            self.forms.append(form)
+            self.current_form = form
+        elif tag == "input" and self.current_form is not None:
+            name = values.get("name")
+            if name and (values.get("type") or "").lower() == "hidden":
+                self.current_form["fields"][name] = values.get("value") or ""
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == "title":
+            self.in_title = False
+        elif tag == "form":
+            self.current_form = None
+
+    def handle_data(self, data: str) -> None:
+        if self.in_title:
+            self.title_parts.append(data)
+
+    @property
+    def is_oidc_form_post(self) -> bool:
+        title = "".join(self.title_parts).strip()
+        has_autosubmit_script = any(
+            urlsplit(source).path.endswith("/app.FormPostResponse.js")
+            for source in self.script_sources
+        )
+        return title == "Submit this form" and has_autosubmit_script
+
+
 class PGUClient:
     """Client for the portal's existing authenticated HTTP session.
 
@@ -91,9 +139,10 @@ class PGUClient:
     def login(self, username: str, password: str) -> None:
         """Sign in through the identity challenge's normal HTML form.
 
-        The form action, fields, and anti-forgery model were inspected on the
-        live login page. An actual credential exchange has not been run by this
-        library; the caller must handle CAPTCHA/2FA if the server requests it.
+        The client follows the portal's same-origin OIDC form-post response
+        before verifying the authenticated session. CAPTCHA is unsupported;
+        use a browser session if the portal enables it. A caller can complete
+        a requested two-factor challenge with ``submit_otp``.
         """
         if not username or not password:
             raise ValueError("username and password must be nonempty")
@@ -139,6 +188,7 @@ class PGUClient:
             data={name: value, "username": username, "password": password},
             headers={"Referer": urljoin(self.base_url, action)},
         )
+        page = self._complete_oidc_form_post(page)
         next_model = self._login_model(page.text)
         if next_model is not None:
             message = next_model.get("errorMessage") or "login was not accepted"
@@ -149,6 +199,34 @@ class PGUClient:
             raise AuthenticationError(f"portal login was rejected: {message}")
         self._pending_otp = None
         self.wallet_balance()  # A redirect alone does not establish authentication.
+
+    def _complete_oidc_form_post(self, response: requests.Response) -> requests.Response:
+        for _ in range(3):
+            parser = _FormPostParser()
+            parser.feed(response.text)
+            if not parser.is_oidc_form_post:
+                return response
+            if len(parser.forms) != 1:
+                raise ProtocolError("identity form-post response has an unexpected form")
+            form = parser.forms[0]
+            fields = form["fields"]
+            if form["method"] != "post" or not {"id_token", "state"} <= fields.keys():
+                raise ProtocolError("identity form-post response is incomplete")
+            target = urljoin(response.url, form["action"] or response.url)
+            target_parts = urlsplit(target)
+            base_parts = urlsplit(self.base_url)
+            if target_parts.scheme != "https" or target_parts.netloc != base_parts.netloc:
+                raise ProtocolError("identity form-post destination is outside the portal origin")
+            origin = f"{base_parts.scheme}://{base_parts.netloc}"
+            response = self._auth_request(
+                "POST", target, data=fields,
+                headers={"Origin": origin, "Referer": response.url},
+            )
+        parser = _FormPostParser()
+        parser.feed(response.text)
+        if parser.is_oidc_form_post:
+            raise ProtocolError("identity form-post response did not complete")
+        return response
 
     def _auth_request(self, method: str, url: str, **kwargs: Any) -> requests.Response:
         try:

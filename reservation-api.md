@@ -40,12 +40,17 @@ its `loginUrl`. It must check the final authenticated credit endpoint.
 
 The page's JavaScript checks `GET /api/v0/Captcha?isactive=wehavecaptcha`.
 If CAPTCHA is enabled, the library stops and the user should sign in in a
-browser. For two-factor login, the page recognizes an `errorMessage` beginning
-with `2FA`/`W2FA`, then submits the four digits as `password=OTP_####` with
-the challenge's username and anti-forgery token. The code supports this flow,
-but no live credential or OTP submission has been run through Python. Cookie
-names and the successful POST redirect chain remain unverified. The client
-also accepts an existing user-owned browser session cookie and validates it.
+browser. After a successful credential POST, the portal returns an HTML page
+titled `Submit this form` with hidden OIDC response fields. Its
+`app.FormPostResponse.js` script submits those fields to the same-origin
+callback. The Python client now posts that form before checking the credit
+endpoint. A live password login and credit check succeeded through the Python
+client on 2026-12-01; the OTP exchange remains unverified. The client also
+accepts an existing user-owned browser session cookie and validates it.
+
+For two-factor login, the page recognizes an `errorMessage` beginning with
+`2FA`/`W2FA`, then submits the four digits as `password=OTP_####` with the
+challenge's username and anti-forgery token.
 
 The authenticated app has `/Home/Logout` and `GET /api/v0/Authentication` for
 login information; the latter is not a credential exchange. No secret values

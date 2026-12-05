@@ -92,21 +92,30 @@ Each person opens a **private** chat with the bot and uses:
 
 1. `/account` to send their PGU username and password. If prompted, send the
    four-digit PGU code. The bot attempts to delete those messages immediately.
-2. `/foods` to select wanted foods from the catalog. Only selected foods are
-   eligible; `/priority` moves them up or down. The catalog contains distinct
-   foods seen in this and next week's menus and grows as new menus appear.
+2. Select wanted foods separately with `/foods breakfast`, `/foods lunch`,
+   and `/foods dinner`. Only foods selected for a meal are eligible for that
+   meal; `/priority <meal>` changes that meal's order. In single-meal mode,
+   `/foods` and `/priority` without an argument use the selected meal. In all
+   mode, include the meal name. The catalog contains distinct foods seen in
+   this and next week's menus and grows as new menus appear.
 3. `/limit 350000` to set the largest **payable** price in rial for one meal.
-4. `/week next` and `/meal lunch` (defaults); or select current week and another
-   meal if desired.
+4. `/week next` and `/meal lunch` are the defaults. Choose another single meal
+   with `/meal breakfast` or `/meal dinner`, or opt in to all three with
+   `/meal all`.
 5. `/resume` to enable periodic bookings. `/pause` stops them, `/status` shows
    settings, and `/forget` removes the account and preferences from the bot DB.
 
-The bot checks the ledger before each day/meal, tries wanted foods in order,
-and checks the ledger again after a successful submission. If a food's server
-capacity is exhausted, it can try the next wanted food; if all fail it retries
-on the next interval. An unclear POST outcome stops the current attempt and
-waits for a fresh ledger read. `/check` runs an extra attempt only while the
-bot is enabled. Successful bookings are sent to the user in Telegram.
+The bot checks the ledger before each day/meal and tries that meal's wanted
+foods in priority order. It checks the ledger again after a successful
+submission. If a food's server capacity is exhausted, it can try the next
+wanted food; if all fail it retries on the next interval. An unclear POST
+outcome stops the current attempt and waits for a fresh ledger read. `/check`
+runs an extra attempt only while the bot is enabled. Successful bookings are
+sent to the user in Telegram.
+
+`/meal all` can make up to three bookings per date: one breakfast, one lunch,
+and one dinner. Configure each meal's wanted foods and priority before using
+`/resume` if you want all three checked.
 
 Telegram bot chats are not end-to-end encrypted. The bot encrypts credentials
 at rest with the Fernet key; Telegram and the bot process still see them in

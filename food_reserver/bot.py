@@ -38,13 +38,37 @@ class BotStore:
                 food_id INTEGER PRIMARY KEY, name TEXT NOT NULL
             );
             CREATE TABLE IF NOT EXISTS preferences (
-                chat_id INTEGER NOT NULL, food_id INTEGER NOT NULL,
+                chat_id INTEGER NOT NULL, meal_id INTEGER NOT NULL,
+                food_id INTEGER NOT NULL,
                 priority INTEGER NOT NULL,
-                PRIMARY KEY (chat_id, food_id)
+                PRIMARY KEY (chat_id, meal_id, food_id)
             );
             CREATE TABLE IF NOT EXISTS metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL);
         """)
+        self._migrate_preferences()
         self.db.commit()
+
+    def _migrate_preferences(self) -> None:
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            columns = {row["name"] for row in self.db.execute("PRAGMA table_info(preferences)")}
+            if "meal_id" in columns:
+                return
+            self.db.execute("ALTER TABLE preferences RENAME TO preferences_legacy")
+            self.db.execute("""
+                CREATE TABLE preferences (
+                    chat_id INTEGER NOT NULL, meal_id INTEGER NOT NULL,
+                    food_id INTEGER NOT NULL, priority INTEGER NOT NULL,
+                    PRIMARY KEY (chat_id, meal_id, food_id)
+                )
+            """)
+            self.db.execute("""
+                INSERT INTO preferences(chat_id, meal_id, food_id, priority)
+                SELECT legacy.chat_id, COALESCE(users.meal_id, 2), legacy.food_id, legacy.priority
+                FROM preferences_legacy AS legacy
+                LEFT JOIN users ON users.chat_id=legacy.chat_id
+            """)
+            self.db.execute("DROP TABLE preferences_legacy")
 
     def update_offset(self) -> int:
         row = self.db.execute("SELECT value FROM metadata WHERE key='telegram_offset'").fetchone()
@@ -105,23 +129,46 @@ class BotStore:
     def foods(self) -> list[sqlite3.Row]:
         return list(self.db.execute("SELECT food_id,name FROM foods ORDER BY name,food_id"))
 
-    def preferences(self, chat: int) -> list[sqlite3.Row]:
+    def preferences(self, chat: int, meal_id: int | None = None) -> list[sqlite3.Row]:
+        if meal_id is None:
+            meal_id = self.user(chat)["meal_id"]
         return list(self.db.execute("SELECT p.food_id,f.name FROM preferences p "
-                                    "JOIN foods f ON f.food_id=p.food_id WHERE p.chat_id=? "
-                                    "ORDER BY p.priority,p.food_id", (chat,)))
+                                    "JOIN foods f ON f.food_id=p.food_id WHERE p.chat_id=? AND p.meal_id=? "
+                                    "ORDER BY p.priority,p.food_id", (chat, meal_id)))
 
-    def toggle(self, chat: int, food_id: int) -> None:
+    def has_preferences(self, chat: int) -> bool:
+        return self.db.execute("SELECT 1 FROM preferences WHERE chat_id=? LIMIT 1", (chat,)).fetchone() is not None
+
+    def _selected_meal(self, chat: int) -> int:
+        meal_id = self.user(chat)["meal_id"]
+        if meal_id not in (1, 2, 3):
+            raise ValueError("a meal must be specified when checking all meals")
+        return meal_id
+
+    def toggle(self, chat: int, meal_id: int, food_id: int | None = None) -> None:
+        if food_id is None:
+            food_id = meal_id
+            meal_id = self._selected_meal(chat)
         if not self.db.execute("SELECT 1 FROM foods WHERE food_id=?", (food_id,)).fetchone():
             return
         with self.db:
-            if self.db.execute("SELECT 1 FROM preferences WHERE chat_id=? AND food_id=?", (chat, food_id)).fetchone():
-                self.db.execute("DELETE FROM preferences WHERE chat_id=? AND food_id=?", (chat, food_id))
+            if self.db.execute("SELECT 1 FROM preferences WHERE chat_id=? AND meal_id=? AND food_id=?",
+                               (chat, meal_id, food_id)).fetchone():
+                self.db.execute("DELETE FROM preferences WHERE chat_id=? AND meal_id=? AND food_id=?",
+                                (chat, meal_id, food_id))
             else:
-                row = self.db.execute("SELECT COALESCE(MAX(priority),0)+1 FROM preferences WHERE chat_id=?", (chat,)).fetchone()
-                self.db.execute("INSERT INTO preferences VALUES (?,?,?)", (chat, food_id, row[0]))
+                row = self.db.execute("SELECT COALESCE(MAX(priority),0)+1 FROM preferences "
+                                      "WHERE chat_id=? AND meal_id=?", (chat, meal_id)).fetchone()
+                self.db.execute("INSERT INTO preferences VALUES (?,?,?,?)", (chat, meal_id, food_id, row[0]))
 
-    def move(self, chat: int, food_id: int, direction: int) -> None:
-        ranks = [r[0] for r in self.db.execute("SELECT food_id FROM preferences WHERE chat_id=? ORDER BY priority,food_id", (chat,))]
+    def move(self, chat: int, meal_id: int, food_id: int, direction: int | None = None) -> None:
+        if direction is None:
+            direction = food_id
+            food_id = meal_id
+            meal_id = self._selected_meal(chat)
+        ranks = [r[0] for r in self.db.execute(
+            "SELECT food_id FROM preferences WHERE chat_id=? AND meal_id=? ORDER BY priority,food_id",
+            (chat, meal_id))]
         if food_id not in ranks:
             return
         index = ranks.index(food_id)
@@ -131,7 +178,8 @@ class BotStore:
         ranks[index], ranks[other] = ranks[other], ranks[index]
         with self.db:
             for position, fid in enumerate(ranks, 1):
-                self.db.execute("UPDATE preferences SET priority=? WHERE chat_id=? AND food_id=?", (position, chat, fid))
+                self.db.execute("UPDATE preferences SET priority=? WHERE chat_id=? AND meal_id=? AND food_id=?",
+                                (position, chat, meal_id, fid))
 
     def forget(self, chat: int) -> None:
         with self.db:
@@ -160,6 +208,9 @@ class Telegram:
 
 
 class ReservationBot:
+    MEALS = {"breakfast": 1, "lunch": 2, "dinner": 3}
+    MEAL_NAMES = {value: key for key, value in MEALS.items()}
+
     def __init__(self, store: BotStore, telegram: Telegram, retry_seconds: int = 600) -> None:
         self.store, self.telegram = store, telegram
         self.retry_seconds = retry_seconds
@@ -195,39 +246,55 @@ class ReservationBot:
         self.pending.pop(chat, None)
         self.stage.pop(chat, None)
         self.refresh_catalog(chat)
-        self.telegram.send(chat, "Account connected. Choose wanted foods with /foods, set /limit, then /resume.")
+        self.telegram.send(chat, "Account connected. Choose wanted foods per meal with /foods breakfast|lunch|dinner, "
+                           "set /limit, then /resume.")
 
     def refresh_catalog(self, chat: int) -> None:
         client = self._client(chat)
         self.store.catalog(client.get_week(0))
         self.store.catalog(client.get_week(1))
 
-    def foods_page(self, chat: int, page: int = 0) -> None:
+    def foods_page(self, chat: int, meal_id: int, page: int = 0) -> None:
         foods = self.store.foods()
-        chosen = {r["food_id"]: i + 1 for i, r in enumerate(self.store.preferences(chat))}
+        meal_name = self.MEAL_NAMES[meal_id]
+        chosen = {r["food_id"]: i + 1 for i, r in enumerate(self.store.preferences(chat, meal_id))}
         page = min(max(page, 0), max(0, (len(foods) - 1) // 8))
         rows = foods[page * 8:(page + 1) * 8]
         if not foods:
             self.telegram.send(chat, "No food has been seen yet. Connect an account with /account.")
             return
         keyboard = [[{"text": f"{chosen.get(r['food_id'], '○')}. {r['name'][:43]}",
-                      "callback_data": f"t:{r['food_id']}:{page}"}] for r in rows]
-        keyboard.append([{"text": "◀", "callback_data": f"p:{max(0,page-1)}"},
+                      "callback_data": f"t:{meal_id}:{r['food_id']}:{page}"}] for r in rows]
+        keyboard.append([{"text": "◀", "callback_data": f"p:{meal_id}:{max(0,page-1)}"},
                          {"text": f"{page+1}/{(len(foods)-1)//8+1}", "callback_data": "noop"},
-                         {"text": "▶", "callback_data": f"p:{min((len(foods)-1)//8,page+1)}"}])
-        self.telegram.send(chat, "Tap only foods you want. Selected foods are tried in priority order.\n"
-                           "Unselected foods will never be reserved. Use /priority to reorder.", keyboard)
+                         {"text": "▶", "callback_data": f"p:{meal_id}:{min((len(foods)-1)//8,page+1)}"}])
+        self.telegram.send(chat, f"Tap only foods you want for {meal_name}. Selected foods are tried in priority order.\n"
+                           f"Unselected foods will never be reserved. Use /priority {meal_name} to reorder.", keyboard)
 
-    def priority_page(self, chat: int) -> None:
-        chosen = self.store.preferences(chat)
+    def priority_page(self, chat: int, meal_id: int) -> None:
+        meal_name = self.MEAL_NAMES[meal_id]
+        chosen = self.store.preferences(chat, meal_id)
         if not chosen:
-            self.telegram.send(chat, "No wanted foods selected. Use /foods.")
+            self.telegram.send(chat, f"No wanted foods selected for {meal_name}. Use /foods {meal_name}.")
             return
-        keyboard = [[{"text": "↑", "callback_data": f"u:{r['food_id']}"},
+        keyboard = [[{"text": "↑", "callback_data": f"u:{meal_id}:{r['food_id']}"},
                      {"text": f"{i+1}. {r['name'][:38]}", "callback_data": "noop"},
-                     {"text": "↓", "callback_data": f"d:{r['food_id']}"}]
+                     {"text": "↓", "callback_data": f"d:{meal_id}:{r['food_id']}"}]
                     for i, r in enumerate(chosen)]
-        self.telegram.send(chat, "First available wanted food wins for each day and meal.", keyboard)
+        self.telegram.send(chat, f"First available wanted food wins for {meal_name}.", keyboard)
+
+    def _command_meal(self, chat: int, arg: str, command: str) -> int | None:
+        if arg:
+            meal_id = self.MEALS.get(arg)
+            if meal_id is None:
+                self.telegram.send(chat, f"Use {command} breakfast, {command} lunch, or {command} dinner.")
+                return None
+            return meal_id
+        meal_id = self.store.user(chat)["meal_id"]
+        if meal_id in self.MEAL_NAMES:
+            return meal_id
+        self.telegram.send(chat, f"Choose a meal: {command} breakfast, {command} lunch, or {command} dinner.")
+        return None
 
     def handle(self, update: dict[str, Any]) -> None:
         if "callback_query" in update:
@@ -238,16 +305,30 @@ class ReservationBot:
             chat = chat_obj["id"]
             self.telegram.call("answerCallbackQuery", callback_query_id=query["id"])
             value = query.get("data", "")
+            parts = value.split(":")
+            kind = parts[0]
+            expected_lengths = {"t": 4, "p": 3, "u": 3, "d": 3}
+            if kind in expected_lengths and len(parts) != expected_lengths[kind]:
+                self.telegram.send(chat, "That menu is outdated. Reopen it with /foods <meal> or /priority <meal>.")
+                return
             try:
-                kind, fid, *rest = value.split(":")
                 if kind == "t":
-                    self.store.toggle(chat, int(fid))
-                    self.foods_page(chat, int(rest[0]))
+                    meal_id, food_id, page = map(int, parts[1:])
+                    if meal_id not in self.MEAL_NAMES:
+                        return
+                    self.store.toggle(chat, meal_id, food_id)
+                    self.foods_page(chat, meal_id, page)
                 elif kind == "p":
-                    self.foods_page(chat, int(fid))
+                    meal_id, page = map(int, parts[1:])
+                    if meal_id not in self.MEAL_NAMES:
+                        return
+                    self.foods_page(chat, meal_id, page)
                 elif kind in ("u", "d"):
-                    self.store.move(chat, int(fid), -1 if kind == "u" else 1)
-                    self.priority_page(chat)
+                    meal_id, food_id = map(int, parts[1:])
+                    if meal_id not in self.MEAL_NAMES:
+                        return
+                    self.store.move(chat, meal_id, food_id, -1 if kind == "u" else 1)
+                    self.priority_page(chat, meal_id)
             except (ValueError, IndexError):
                 pass
             return
@@ -273,10 +354,22 @@ class ReservationBot:
                     self.pending[chat] = (username, text, client)
                     self.stage[chat] = "otp"
                     self.telegram.send(chat, "Send the four-digit login code from PGU.")
-                except PGUError:
+                except PGUError as exc:
                     self.stage.pop(chat, None)
                     self.pending.pop(chat, None)
-                    self.telegram.send(chat, "Login failed. Use /account to try again.")
+                    cause = exc.__cause__
+                    cause_type = type(cause).__name__ if cause is not None else "unknown"
+                    if isinstance(exc, AuthenticationError) and str(exc) == "identity GET failed":
+                        LOG.warning("PGU login challenge request failed (%s)", cause_type)
+                        self.telegram.send(chat, "PGU couldn't start the login challenge. Your password was not sent. "
+                                           "Wait a bit, then try /account again.")
+                    elif isinstance(exc, AuthenticationError) and str(exc) == "identity POST failed":
+                        LOG.warning("PGU login submission failed (%s)", cause_type)
+                        self.telegram.send(chat, "PGU connection failed during sign-in. Please try /account again; "
+                                           "the login request may have reached PGU.")
+                    else:
+                        LOG.warning("PGU account login failed (%s)", type(exc).__name__)
+                        self.telegram.send(chat, "Login failed. Use /account to try again.")
                 else:
                     self._finish_account(chat, username, text, client)
             else:
@@ -298,9 +391,12 @@ class ReservationBot:
         command = command.split("@")[0].lower()
         arg = args[0].strip().lower() if args else ""
         if command in ("/start", "/help"):
-            self.telegram.send(chat, "PGU food bot (private chat only).\n/account: connect PGU\n/foods: select wanted foods\n"
-                               "/priority: change order\n/limit 350000: max rial per meal\n/week next|current\n"
-                               "/meal lunch|dinner|breakfast\n/resume, /pause, /check, /status, /forget, /cancel")
+            self.telegram.send(chat, "PGU food bot (private chat only).\n/account: connect PGU\n"
+                               "/foods breakfast|lunch|dinner: select wanted foods\n"
+                               "/priority breakfast|lunch|dinner: change order\n"
+                               "/limit 350000: max rial per meal\n/week next|current\n"
+                               "/meal breakfast|lunch|dinner|all\n"
+                               "/resume, /pause, /check, /status, /forget, /cancel")
         elif command == "/account":
             self.store.setting(chat, paused=1)
             self.stage[chat] = "username"
@@ -311,11 +407,15 @@ class ReservationBot:
             self.pending.pop(chat, None)
             self.telegram.send(chat, "Account entry cancelled.")
         elif command == "/foods":
-            if self.store.account(chat):
-                self.refresh_catalog(chat)
-            self.foods_page(chat)
+            meal_id = self._command_meal(chat, arg, "/foods")
+            if meal_id is not None:
+                if self.store.account(chat):
+                    self.refresh_catalog(chat)
+                self.foods_page(chat, meal_id)
         elif command == "/priority":
-            self.priority_page(chat)
+            meal_id = self._command_meal(chat, arg, "/priority")
+            if meal_id is not None:
+                self.priority_page(chat, meal_id)
         elif command == "/limit":
             if not arg.isdecimal() or int(arg) <= 0:
                 self.telegram.send(chat, "Use /limit 350000 (rial per meal).")
@@ -329,16 +429,18 @@ class ReservationBot:
             else:
                 self.telegram.send(chat, "Use /week next or /week current.")
         elif command == "/meal":
-            mapping = {"breakfast": 1, "lunch": 2, "dinner": 3}
+            mapping = {**self.MEALS, "all": 0}
             if arg in mapping:
                 self.store.setting(chat, meal_id=mapping[arg])
-                self.telegram.send(chat, f"Target meal: {arg}.")
+                self.telegram.send(chat, f"Target meals: {arg}." if arg == "all" else f"Target meal: {arg}.")
             else:
-                self.telegram.send(chat, "Use /meal breakfast, /meal lunch, or /meal dinner.")
+                self.telegram.send(chat, "Use /meal breakfast, /meal lunch, /meal dinner, or /meal all.")
         elif command == "/resume":
             user = self.store.user(chat)
-            if not self.store.account(chat) or not self.store.preferences(chat) or user["max_price"] <= 0:
-                self.telegram.send(chat, "Set /account, select wanted /foods, and set /limit first.")
+            has_selected_preferences = (self.store.has_preferences(chat) if user["meal_id"] == 0 else
+                                        bool(self.store.preferences(chat, user["meal_id"])))
+            if not self.store.account(chat) or not has_selected_preferences or user["max_price"] <= 0:
+                self.telegram.send(chat, "Set /account, select wanted foods with /foods <meal>, and set /limit first.")
             else:
                 self.store.setting(chat, paused=0)
                 self.telegram.send(chat, "Automatic reservations enabled. I will retry every "
@@ -354,10 +456,13 @@ class ReservationBot:
             self.telegram.send(chat, "Account and food preferences removed from the bot database.")
         elif command == "/status":
             user = self.store.user(chat)
+            meal = "all" if user["meal_id"] == 0 else self.MEAL_NAMES.get(user["meal_id"], "unknown")
+            wanted_count = (sum(len(self.store.preferences(chat, meal_id)) for meal_id in self.MEAL_NAMES)
+                            if user["meal_id"] == 0 else len(self.store.preferences(chat, user["meal_id"])))
             self.telegram.send(chat, f"Account: {'connected' if self.store.account(chat) else 'missing'}\n"
                                f"Automatic: {'paused' if user['paused'] else 'on'}\n"
-                               f"Week: {'next' if user['week_offset'] else 'current'}; meal ID: {user['meal_id']}\n"
-                               f"Wanted foods: {len(self.store.preferences(chat))}\nMax: {user['max_price']:,} rial")
+                               f"Week: {'next' if user['week_offset'] else 'current'}; meal: {meal}\n"
+                               f"Wanted foods: {wanted_count}\nMax: {user['max_price']:,} rial")
         elif command == "/check":
             if self.store.user(chat)["paused"]:
                 self.telegram.send(chat, "Automatic reservations are paused. Use /resume to enable bookings.")
@@ -367,8 +472,12 @@ class ReservationBot:
 
     def check_user(self, chat: int) -> None:
         user = self.store.user(chat)
-        favorites = [r["food_id"] for r in self.store.preferences(chat)]
-        if not favorites or user["max_price"] <= 0:
+        meal_ids = list(self.MEAL_NAMES) if user["meal_id"] == 0 else [user["meal_id"]]
+        preferences = {
+            meal_id: [row["food_id"] for row in self.store.preferences(chat, meal_id)]
+            for meal_id in meal_ids if meal_id in self.MEAL_NAMES
+        }
+        if not any(preferences.values()) or user["max_price"] <= 0:
             return
         try:
             client = self._client(chat)
@@ -379,9 +488,11 @@ class ReservationBot:
             ledger = client.get_reserved_food(week[0]["DayDate"], week[-1]["DayDate"])
             for day in week:
                 for meal in day["Meals"]:
-                    if meal.get("MealId") != user["meal_id"] or meal.get("MealState") != 0:
+                    meal_id = meal.get("MealId")
+                    favorites = preferences.get(meal_id, [])
+                    if not favorites or meal.get("MealState") != 0:
                         continue
-                    date, meal_id = day["DayDate"], meal["MealId"]
+                    date = day["DayDate"]
                     if meal.get("LastReserved") or any(
                         r.get("Date") == date and r.get("MealID") == meal_id and r.get("State") in (1, 2)
                         and not r.get("IsDeleted") for r in ledger

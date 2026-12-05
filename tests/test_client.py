@@ -53,17 +53,32 @@ def login_page(error=None):
     return '<script id="modelJson" type="application/json">' + html.escape(json.dumps(model)) + '</script>'
 
 
+def oidc_form_post_page(action=""):
+    return f'''<!doctype html><html><head><title>Submit this form</title>
+<script src="/identity/assets/app.FormPostResponse.js"></script></head><body>
+<form method="post" action="{action}">
+<input type="hidden" name="id_token" value="test-id-token">
+<input type="hidden" name="access_token" value="test-access-token">
+<input type="hidden" name="token_type" value="Bearer">
+<input type="hidden" name="expires_in" value="3600">
+<input type="hidden" name="scope" value="openid">
+<input type="hidden" name="state" value="test-state">
+<input type="hidden" name="session_state" value="test-session">
+</form></body></html>'''
+
+
 class LoginSession(FakeSession):
-    def __init__(self, pages, replies):
+    def __init__(self, pages, replies, response_urls=None):
         super().__init__(replies)
         self.pages = pages
         self.posts = []
+        self.response_urls = list(response_urls or [])
 
     def request(self, method, url, *, timeout=None, **kwargs):
         self.posts.append((method, url, kwargs))
         response = requests.Response()
         response.status_code = 200
-        response.url = url
+        response.url = self.response_urls.pop(0) if self.response_urls else url
         response._content = self.pages.pop(0).encode()
         response.headers["Content-Type"] = "text/html"
         return response
@@ -125,6 +140,44 @@ class ClientTests(unittest.TestCase):
             client.login("user", "secret")
         client.submit_otp("1234")
         self.assertEqual(session.posts[2][2]["data"]["password"], "OTP_1234")
+
+    def test_password_login_submits_oidc_form_post_before_verifying_credit(self):
+        authorize_url = "https://self.pgu.ac.ir/identity/connect/authorize?client=test"
+        session = LoginSession(
+            [login_page(), oidc_form_post_page(), "<main>signed in</main>"],
+            [0, 400000],
+            ["https://self.pgu.ac.ir/identity/login?signin=test",
+             authorize_url,
+             "https://self.pgu.ac.ir/"],
+        )
+
+        PGUClient(session=session).login("user", "secret")
+
+        self.assertEqual([request[0] for request in session.posts], ["GET", "POST", "POST"])
+        method, url, options = session.posts[2]
+        self.assertEqual((method, url), ("POST", authorize_url))
+        self.assertEqual(options["data"], {
+            "id_token": "test-id-token",
+            "access_token": "test-access-token",
+            "token_type": "Bearer",
+            "expires_in": "3600",
+            "scope": "openid",
+            "state": "test-state",
+            "session_state": "test-session",
+        })
+
+    def test_password_login_rejects_cross_origin_oidc_form_post(self):
+        session = LoginSession(
+            [login_page(), oidc_form_post_page("https://attacker.example/collect")],
+            [0, 400000],
+            ["https://self.pgu.ac.ir/identity/login?signin=test",
+             "https://self.pgu.ac.ir/identity/connect/authorize?client=test"],
+        )
+
+        with self.assertRaises(ProtocolError):
+            PGUClient(session=session).login("user", "secret")
+
+        self.assertEqual([request[0] for request in session.posts], ["GET", "POST"])
 
     def test_unexpected_calendar_response_fails(self):
         with self.assertRaises(ProtocolError):
