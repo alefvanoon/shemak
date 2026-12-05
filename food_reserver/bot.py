@@ -455,7 +455,7 @@ class ReservationBot:
         command = command.split("@")[0].lower()
         arg = args[0].strip().lower() if args else ""
         if command in ("/start", "/help"):
-            self.telegram.send(chat, "PGU food bot (private chat only).\n/account: connect PGU\n"
+            self.telegram.send(chat, "Shemak! If you know, you know.\n/account: connect PGU\n"
                                "/foods breakfast|lunch|dinner: select wanted foods\n"
                                "/priority breakfast|lunch|dinner: change order\n"
                                "/limit 350000: max rial per meal\n/week next|current\n"
