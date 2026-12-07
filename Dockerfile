@@ -5,6 +5,7 @@ COPY --from=ghcr.io/astral-sh/uv:0.13.13 /uv /uvx /bin/
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     FOOD_BOT_DB=/data/food-bot.sqlite3 \
+    FOOD_BOT_LOG_LEVEL=INFO \
     PATH="/app/.venv/bin:$PATH"
 
 WORKDIR /app

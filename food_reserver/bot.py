@@ -7,10 +7,18 @@ import logging
 import os
 import sqlite3
 from collections import deque
+from dataclasses import dataclass
 from pathlib import Path
+from time import monotonic
 from typing import Any, Callable
 
 from aiogram import Bot, Dispatcher
+from aiogram.exceptions import (
+    TelegramAPIError,
+    TelegramNetworkError,
+    TelegramRetryAfter,
+    TelegramServerError,
+)
 from aiogram.types import (
     CallbackQuery,
     InlineKeyboardButton,
@@ -29,6 +37,49 @@ from .client import (
 )
 
 LOG = logging.getLogger(__name__)
+MAX_TELEGRAM_RETRIES = 3
+MAX_TELEGRAM_RETRY_DELAY = 300
+BOT_COMMANDS = {
+    "/start",
+    "/help",
+    "/account",
+    "/cancel",
+    "/foods",
+    "/priority",
+    "/limit",
+    "/week",
+    "/meal",
+    "/resume",
+    "/pause",
+    "/forget",
+    "/status",
+    "/check",
+}
+
+
+def _command_name(text: str) -> str:
+    if not text:
+        return ""
+    return text.split(maxsplit=1)[0].split("@")[0].lower()
+
+
+@dataclass
+class _TelegramAction:
+    method: str
+    params: dict[str, Any]
+    on_success: Callable[[], None] | None = None
+    on_failure: Callable[[], None] | None = None
+    attempts: int = 0
+    retry_at: float = 0.0
+
+
+def _log_handler_error(context: str, exc: Exception) -> None:
+    if isinstance(exc, TelegramAPIError):
+        # Older supported aiogram releases may include the bot token in
+        # Telegram network exception details.
+        LOG.error("%s failed (Telegram %s)", context, type(exc).__name__)
+    else:
+        LOG.exception("%s failed", context)
 
 
 class BotStore:
@@ -148,6 +199,11 @@ class BotStore:
 
     def user(self, chat: int) -> sqlite3.Row:
         self.ensure(chat)
+        return self.db.execute(
+            "SELECT * FROM users WHERE chat_id=?", (chat,)
+        ).fetchone()
+
+    def user_if_exists(self, chat: int) -> sqlite3.Row | None:
         return self.db.execute(
             "SELECT * FROM users WHERE chat_id=?", (chat,)
         ).fetchone()
@@ -293,11 +349,21 @@ class AiogramTelegram:
 
     def __init__(self, token: str) -> None:
         self.token = token
-        self.actions: deque[
-            tuple[str, dict[str, Any], Callable[[], None] | None]
-        ] = deque()
+        self.actions: deque[_TelegramAction] = deque()
         self.predeleted_messages: set[tuple[int, int]] = set()
         self.preanswered_callbacks: set[str] = set()
+        self._flush_lock = asyncio.Lock()
+
+    def _queue(
+        self,
+        method: str,
+        params: dict[str, Any],
+        on_success: Callable[[], None] | None = None,
+        on_failure: Callable[[], None] | None = None,
+    ) -> None:
+        self.actions.append(
+            _TelegramAction(method, params, on_success, on_failure)
+        )
 
     def call(self, method: str, **params: Any) -> None:
         if method == "deleteMessage":
@@ -312,7 +378,7 @@ class AiogramTelegram:
                 return
         if method not in ("deleteMessage", "answerCallbackQuery"):
             raise ValueError(f"unsupported Telegram method: {method}")
-        self.actions.append((method, params, None))
+        self._queue(method, params)
 
     def send(
         self,
@@ -323,37 +389,67 @@ class AiogramTelegram:
         params: dict[str, Any] = {"chat_id": chat, "text": text}
         if keyboard is not None:
             params["reply_markup"] = keyboard
-        self.actions.append(("sendMessage", params, None))
+        self._queue("sendMessage", params)
 
     def send_after(
-        self, chat: int, text: str, on_success: Callable[[], None]
+        self,
+        chat: int,
+        text: str,
+        on_success: Callable[[], None],
+        on_failure: Callable[[], None] | None = None,
     ) -> None:
-        self.actions.append(
-            ("sendMessage", {"chat_id": chat, "text": text}, on_success)
+        self._queue(
+            "sendMessage",
+            {"chat_id": chat, "text": text},
+            on_success,
+            on_failure,
         )
 
     async def delete_before_handling(
         self, bot: Bot, chat: int, message_id: int
     ) -> None:
         try:
-            await bot.delete_message(chat_id=chat, message_id=message_id)
-        except Exception:
-            LOG.warning(
-                "Could not delete a credential message for chat %s", chat
+            deleted = await bot.delete_message(
+                chat_id=chat, message_id=message_id
             )
-        self.predeleted_messages.add((chat, message_id))
+        except Exception as exc:
+            _log_handler_error(
+                f"deleting credential message for chat {chat}", exc
+            )
+        else:
+            if deleted:
+                self.predeleted_messages.add((chat, message_id))
+            else:
+                LOG.warning(
+                    "Telegram did not delete credential message %s "
+                    "from chat %s",
+                    message_id,
+                    chat,
+                )
 
     async def answer_before_handling(self, bot: Bot, callback_id: str) -> None:
-        await bot.answer_callback_query(callback_query_id=callback_id)
-        self.preanswered_callbacks.add(callback_id)
+        try:
+            answered = await bot.answer_callback_query(
+                callback_query_id=callback_id
+            )
+        except Exception as exc:
+            _log_handler_error("answering Telegram callback", exc)
+        else:
+            if answered:
+                self.preanswered_callbacks.add(callback_id)
 
     async def flush(self, bot: Bot) -> None:
-        pending: list[
-            tuple[str, dict[str, Any], Callable[[], None] | None]
-        ] = []
-        while self.actions:
+        async with self._flush_lock:
+            await self._flush(bot)
+
+    async def _flush(self, bot: Bot) -> None:
+        pending: list[_TelegramAction] = []
+        for _ in range(len(self.actions)):
             action = self.actions.popleft()
-            method, params, on_success = action
+            method, params = action.method, action.params
+            if action.retry_at > monotonic():
+                pending.append(action)
+                continue
             try:
                 if method == "sendMessage":
                     send_params = dict(params)
@@ -374,24 +470,70 @@ class AiogramTelegram:
                 elif method == "answerCallbackQuery":
                     await bot.answer_callback_query(**params)
             except Exception as exc:
-                pending.append(action)
-                LOG.warning(
-                    "Telegram %s failed for chat %s (%s); retaining it "
-                    "for retry",
-                    method,
-                    params.get("chat_id", "unknown"),
-                    type(exc).__name__,
-                )
-                continue
-            if on_success is not None:
-                try:
-                    on_success()
-                except Exception as exc:
+                delay = self._retry_delay(exc, action.attempts)
+                if not isinstance(exc, TelegramAPIError):
+                    LOG.debug(
+                        "Telegram %s failure details",
+                        method,
+                        exc_info=exc,
+                    )
+                if (
+                    delay is not None
+                    and action.attempts < MAX_TELEGRAM_RETRIES
+                ):
+                    action.attempts += 1
+                    action.retry_at = monotonic() + delay
+                    pending.append(action)
+                    LOG.warning(
+                        "Telegram %s failed for chat %s (%s); retry %s/%s "
+                        "in %s seconds",
+                        method,
+                        params.get("chat_id", "unknown"),
+                        type(exc).__name__,
+                        action.attempts,
+                        MAX_TELEGRAM_RETRIES,
+                        delay,
+                    )
+                else:
                     LOG.error(
-                        "Could not record Telegram delivery state (%s)",
+                        "Dropping Telegram %s for chat %s after %s " "(%s)",
+                        method,
+                        params.get("chat_id", "unknown"),
+                        action.attempts + 1,
                         type(exc).__name__,
                     )
+                    if method == "deleteMessage":
+                        LOG.error(
+                            "Telegram could not delete message %s from "
+                            "chat %s",
+                            params.get("message_id", "unknown"),
+                            params.get("chat_id", "unknown"),
+                        )
+                    if action.on_failure is not None:
+                        try:
+                            action.on_failure()
+                        except Exception as failure_exc:
+                            _log_handler_error(
+                                "recording Telegram delivery failure",
+                                failure_exc,
+                            )
+                continue
+            if action.on_success is not None:
+                try:
+                    action.on_success()
+                except Exception as exc:
+                    _log_handler_error(
+                        "recording Telegram delivery state", exc
+                    )
         self.actions.extendleft(reversed(pending))
+
+    @staticmethod
+    def _retry_delay(exc: Exception, attempts: int) -> int | None:
+        if isinstance(exc, TelegramRetryAfter):
+            return min(exc.retry_after, MAX_TELEGRAM_RETRY_DELAY)
+        if isinstance(exc, (TelegramNetworkError, TelegramServerError)):
+            return min(2 ** (attempts + 1), 60)
+        return None
 
 
 class ReservationBot:
@@ -410,7 +552,16 @@ class ReservationBot:
         self.pending: dict[int, tuple[str, str, PGUClient]] = {}
         self.clients: dict[int, PGUClient] = {}
         self._pending_alerts: set[tuple[int, str]] = set()
-        self._action_lock = asyncio.Lock()
+        self._account_locks: dict[int, asyncio.Lock] = {}
+        self._check_locks: dict[int, asyncio.Lock] = {}
+
+    @staticmethod
+    def _chat_lock(locks: dict[int, asyncio.Lock], chat: int) -> asyncio.Lock:
+        lock = locks.get(chat)
+        if lock is None:
+            lock = asyncio.Lock()
+            locks[chat] = lock
+        return lock
 
     def _delete(self, chat: int, message_id: int) -> None:
         try:
@@ -438,6 +589,23 @@ class ReservationBot:
         self.clients[chat] = client
         return client
 
+    async def _client_async(self, chat: int) -> PGUClient:
+        if chat in self.clients:
+            return self.clients[chat]
+        account = self.store.account(chat)
+        if not account:
+            raise AuthenticationError("set an account with /account")
+        client = PGUClient()
+        LOG.debug("Signing in to PGU for chat %s", chat)
+        try:
+            await asyncio.to_thread(client.login, *account)
+        except TwoFactorRequired:
+            self.pending[chat] = (account[0], account[1], client)
+            self.stage[chat] = "otp"
+            raise
+        self.clients[chat] = client
+        return client
+
     def _finish_account(
         self, chat: int, username: str, password: str, client: PGUClient
     ) -> None:
@@ -445,17 +613,68 @@ class ReservationBot:
         self.clients[chat] = client
         self.pending.pop(chat, None)
         self.stage.pop(chat, None)
-        self.refresh_catalog(chat)
+        try:
+            self.refresh_catalog(chat)
+        except Exception as exc:
+            self._log_catalog_refresh_failure(exc)
+            self.telegram.send(
+                chat,
+                "Account connected, but the menu could not be refreshed. "
+                "Your cached foods remain available; new foods will load "
+                "after a successful refresh.",
+            )
+            return
+        self._send_account_connected(chat)
+
+    async def _finish_account_async(
+        self, chat: int, username: str, password: str, client: PGUClient
+    ) -> None:
+        self.store.save_account(chat, username, password)
+        self.clients[chat] = client
+        self.pending.pop(chat, None)
+        self.stage.pop(chat, None)
+        try:
+            async with self._chat_lock(self._check_locks, chat):
+                try:
+                    await self._refresh_catalog_async(client)
+                finally:
+                    self.clients[chat] = client
+        except Exception as exc:
+            self._log_catalog_refresh_failure(exc)
+            self.telegram.send(
+                chat,
+                "Account connected, but the menu could not be refreshed. "
+                "Your cached foods remain available; new foods will load "
+                "after a successful refresh.",
+            )
+            return
+        self._send_account_connected(chat)
+
+    def _send_account_connected(self, chat: int) -> None:
         self.telegram.send(
             chat,
             "Account connected. Choose wanted foods per meal with "
             "/foods breakfast|lunch|dinner, set /limit, then /resume.",
         )
 
+    @staticmethod
+    def _log_catalog_refresh_failure(exc: Exception) -> None:
+        LOG.warning(
+            "Catalog refresh after successful login failed (%s)",
+            type(exc).__name__,
+        )
+        LOG.debug("Catalog refresh failure details", exc_info=exc)
+
     def refresh_catalog(self, chat: int) -> None:
         client = self._client(chat)
         self.store.catalog(client.get_week(0))
         self.store.catalog(client.get_week(1))
+
+    async def _refresh_catalog_async(self, client: PGUClient) -> None:
+        current_week = await asyncio.to_thread(client.get_week, 0)
+        next_week = await asyncio.to_thread(client.get_week, 1)
+        self.store.catalog(current_week)
+        self.store.catalog(next_week)
 
     def foods_page(self, chat: int, meal_id: int, page: int = 0) -> None:
         foods = self.store.foods()
@@ -472,7 +691,8 @@ class ReservationBot:
         if not foods:
             self.telegram.send(
                 chat,
-                "No food has been seen yet. Connect an account with /account.",
+                "No foods are cached yet. A successful /account login "
+                "loads the catalog.",
             )
             return
         keyboard = [
@@ -629,11 +849,135 @@ class ReservationBot:
         except (ValueError, IndexError):
             pass
 
+    def _report_login_failure(self, chat: int, exc: PGUError) -> None:
+        cause = exc.__cause__
+        cause_type = type(cause).__name__ if cause is not None else "unknown"
+        if (
+            isinstance(exc, AuthenticationError)
+            and str(exc) == "identity GET failed"
+        ):
+            LOG.warning("PGU login challenge request failed (%s)", cause_type)
+            self.telegram.send(
+                chat,
+                "PGU couldn't start the login challenge. Your password "
+                "was not sent. Wait a bit, then try /account again.",
+            )
+        elif (
+            isinstance(exc, AuthenticationError)
+            and str(exc) == "identity POST failed"
+        ):
+            LOG.warning("PGU login submission failed (%s)", cause_type)
+            self.telegram.send(
+                chat,
+                "PGU connection failed during sign-in. Please try /account "
+                "again; the login request may have reached PGU.",
+            )
+        else:
+            LOG.warning("PGU account login failed (%s)", type(exc).__name__)
+            self.telegram.send(
+                chat, "Login failed. Use /account to try again."
+            )
+
+    async def _handle_account_input_async(
+        self, chat: int, message_id: int, text: str
+    ) -> None:
+        self.store.ensure(chat)
+        stage = self.stage.get(chat)
+        self._delete(chat, message_id)
+        if stage == "username":
+            self.stage[chat] = "password"
+            self.pending[chat] = (text, "", PGUClient())
+            self.telegram.send(
+                chat,
+                "Send your PGU password. I will try to delete that "
+                "message immediately.",
+            )
+            return
+        if stage == "password":
+            username, _, client = self.pending[chat]
+            try:
+                await asyncio.to_thread(client.login, username, text)
+            except TwoFactorRequired:
+                self.pending[chat] = (username, text, client)
+                self.stage[chat] = "otp"
+                self.telegram.send(
+                    chat, "Send the four-digit login code from PGU."
+                )
+            except PGUError as exc:
+                self.stage.pop(chat, None)
+                self.pending.pop(chat, None)
+                self._report_login_failure(chat, exc)
+            except ValueError:
+                self.stage.pop(chat, None)
+                self.pending.pop(chat, None)
+                self.telegram.send(
+                    chat, "Login failed. Use /account to try again."
+                )
+            else:
+                await self._finish_account_async(chat, username, text, client)
+            return
+        if stage == "otp":
+            username, password, client = self.pending[chat]
+            try:
+                await asyncio.to_thread(client.submit_otp, text)
+            except TwoFactorRequired:
+                self.telegram.send(
+                    chat,
+                    "Code rejected or expired. Use /account to start again.",
+                )
+                self.stage.pop(chat, None)
+                self.pending.pop(chat, None)
+            except (PGUError, ValueError):
+                self.telegram.send(
+                    chat, "Code failed. Use /account to start again."
+                )
+                self.stage.pop(chat, None)
+                self.pending.pop(chat, None)
+            else:
+                await self._finish_account_async(
+                    chat, username, password, client
+                )
+
+    async def handle_message_async(self, message: Message) -> bool:
+        """Handle network flows without blocking Telegram polling."""
+        if message.chat.type != "private":
+            return False
+        chat = message.chat.id
+        text = message.text.strip() if message.text else ""
+        stage = self.stage.get(chat)
+        command = _command_name(text)
+        if (
+            stage in ("username", "password", "otp")
+            and command not in BOT_COMMANDS
+        ):
+            await self._handle_account_input_async(
+                chat, message.message_id, text
+            )
+            return True
+        if command != "/check":
+            return False
+        self.store.ensure(chat)
+        if self.store.user(chat)["paused"]:
+            self.telegram.send(
+                chat,
+                "Automatic reservations are paused. "
+                "Use /resume to enable bookings.",
+            )
+        else:
+            await self.check_user_async(chat)
+            self.telegram.send(
+                chat,
+                "Reservation attempt completed. "
+                "Any confirmed booking was sent above.",
+            )
+        return True
+
     def _handle_message(self, chat: int, mid: int, text: str) -> None:
         self.store.ensure(chat)
         stage = self.stage.get(chat)
-        if stage in ("username", "password", "otp") and not text.startswith(
-            "/cancel"
+        if (
+            stage in ("username", "password", "otp")
+            and _command_name(text) not in BOT_COMMANDS
         ):
             self._delete(chat, mid)
             if stage == "username":
@@ -657,46 +1001,7 @@ class ReservationBot:
                 except PGUError as exc:
                     self.stage.pop(chat, None)
                     self.pending.pop(chat, None)
-                    cause = exc.__cause__
-                    cause_type = (
-                        type(cause).__name__
-                        if cause is not None
-                        else "unknown"
-                    )
-                    if (
-                        isinstance(exc, AuthenticationError)
-                        and str(exc) == "identity GET failed"
-                    ):
-                        LOG.warning(
-                            "PGU login challenge request failed (%s)",
-                            cause_type,
-                        )
-                        self.telegram.send(
-                            chat,
-                            "PGU couldn't start the login challenge. "
-                            "Your password was not sent. "
-                            "Wait a bit, then try /account again.",
-                        )
-                    elif (
-                        isinstance(exc, AuthenticationError)
-                        and str(exc) == "identity POST failed"
-                    ):
-                        LOG.warning(
-                            "PGU login submission failed (%s)", cause_type
-                        )
-                        self.telegram.send(
-                            chat,
-                            "PGU connection failed during sign-in. "
-                            "Please try /account again; "
-                            "the login request may have reached PGU.",
-                        )
-                    else:
-                        LOG.warning(
-                            "PGU account login failed (%s)", type(exc).__name__
-                        )
-                        self.telegram.send(
-                            chat, "Login failed. Use /account to try again."
-                        )
+                    self._report_login_failure(chat, exc)
                 else:
                     self._finish_account(chat, username, text, client)
             else:
@@ -720,9 +1025,9 @@ class ReservationBot:
                 else:
                     self._finish_account(chat, username, password, client)
             return
-        command, *args = text.split(maxsplit=1)
-        command = command.split("@")[0].lower()
-        arg = args[0].strip().lower() if args else ""
+        command = _command_name(text)
+        parts = text.split(maxsplit=1)
+        arg = parts[1].strip().lower() if len(parts) > 1 else ""
         if command in ("/start", "/help"):
             self.telegram.send(
                 chat,
@@ -749,8 +1054,6 @@ class ReservationBot:
         elif command == "/foods":
             meal_id = self._command_meal(chat, arg, "/foods")
             if meal_id is not None:
-                if self.store.account(chat):
-                    self.refresh_catalog(chat)
                 self.foods_page(chat, meal_id)
         elif command == "/priority":
             meal_id = self._command_meal(chat, arg, "/priority")
@@ -866,7 +1169,27 @@ class ReservationBot:
                 )
 
     def check_user(self, chat: int) -> None:
-        user = self.store.user(chat)
+        """Synchronous compatibility wrapper for reservation checks."""
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            asyncio.run(self.check_user_async(chat))
+            return
+        raise RuntimeError(
+            "check_user cannot run inside an event loop; await "
+            "check_user_async instead"
+        )
+
+    async def check_user_async(self, chat: int) -> None:
+        """Check reservations while keeping blocking PGU calls off-loop."""
+        async with self._chat_lock(self._check_locks, chat):
+            await self._check_user_async(chat)
+
+    async def _check_user_async(self, chat: int) -> None:
+        user = self.store.user_if_exists(chat)
+        if user is None:
+            return
+        LOG.debug("Starting reservation check for chat %s", chat)
         meal_ids = (
             list(self.MEAL_NAMES)
             if user["meal_id"] == 0
@@ -882,13 +1205,17 @@ class ReservationBot:
         if not any(preferences.values()) or user["max_price"] <= 0:
             return
         try:
-            client = self._client(chat)
-            week = client.get_week(user["week_offset"])
+            client = await self._client_async(chat)
+            week = await asyncio.to_thread(
+                client.get_week, user["week_offset"]
+            )
             self.store.catalog(week)
             if not week:
                 return
-            ledger = client.get_reserved_food(
-                week[0]["DayDate"], week[-1]["DayDate"]
+            ledger = await asyncio.to_thread(
+                client.get_reserved_food,
+                week[0]["DayDate"],
+                week[-1]["DayDate"],
             )
             for day in week:
                 for meal in day["Meals"]:
@@ -925,22 +1252,49 @@ class ReservationBot:
                             payable = hall.get("Price", 10**18) - hall.get(
                                 "Yarane", 0
                             )
-                            if payable < 0 or payable > user["max_price"]:
+                            live_user = self.store.user_if_exists(chat)
+                            if live_user is None:
+                                return
+                            if (
+                                live_user["paused"]
+                                or payable < 0
+                                or payable > live_user["max_price"]
+                                or food_id
+                                not in [
+                                    row["food_id"]
+                                    for row in self.store.preferences(
+                                        chat, meal_id
+                                    )
+                                ]
+                            ):
+                                if live_user["paused"]:
+                                    return
                                 continue
                             try:
-                                result = client.reserve_food(
+                                result = await asyncio.to_thread(
+                                    client.reserve_food,
                                     date,
                                     meal_id,
                                     food_id,
                                     hall["SelfId"],
-                                    max_price_riyal=user["max_price"],
+                                    max_price_riyal=live_user["max_price"],
                                     week=user["week_offset"],
                                 )
                             except ReservationUncertain:
                                 raise
+                            except AuthenticationError:
+                                raise
                             except PGUError:
                                 continue
                             if result.get("StateCode") == 0:
+                                LOG.info(
+                                    "Reservation confirmed for chat %s: "
+                                    "%s meal %s food %s",
+                                    chat,
+                                    date,
+                                    meal_id,
+                                    food_id,
+                                )
                                 self.telegram.send(
                                     chat,
                                     f"Confirmed: {date} {meal['MealName']} — "
@@ -957,7 +1311,9 @@ class ReservationBot:
                                 break
                             # The server rejected it. Recheck before
                             # another choice.
-                            fresh = client.get_reserved_food(date, date)
+                            fresh = await asyncio.to_thread(
+                                client.get_reserved_food, date, date
+                            )
                             if any(
                                 r.get("MealID") == meal_id
                                 and r.get("State") in (1, 2)
@@ -973,14 +1329,22 @@ class ReservationBot:
                             for r in ledger
                         ):
                             break
-            self.store.setting(chat, last_error="")
+            if self.store.user_if_exists(chat) is not None:
+                self.store.setting(chat, last_error="")
         except TwoFactorRequired:
+            LOG.warning("PGU requested two-factor login for chat %s", chat)
             self._alert(
                 chat,
                 "PGU requires a login code. "
                 "Send the code in this private chat.",
             )
         except (PGUError, requests.RequestException, RuntimeError) as exc:
+            LOG.warning(
+                "Reservation check for chat %s failed (%s)",
+                chat,
+                type(exc).__name__,
+            )
+            LOG.debug("Reservation check failure details", exc_info=exc)
             if isinstance(exc, AuthenticationError) and not isinstance(
                 exc, TwoFactorRequired
             ):
@@ -994,10 +1358,10 @@ class ReservationBot:
 
     def _alert(self, chat: int, message: str) -> None:
         key = (chat, message)
-        if (
-            self.store.user(chat)["last_error"] == message
-            or key in self._pending_alerts
-        ):
+        user = self.store.user_if_exists(chat)
+        if user is None:
+            return
+        if user["last_error"] == message or key in self._pending_alerts:
             return
         self._pending_alerts.add(key)
 
@@ -1011,46 +1375,75 @@ class ReservationBot:
             finally:
                 self._pending_alerts.discard(key)
 
+        def mark_failed() -> None:
+            self._pending_alerts.discard(key)
+
         send_after = getattr(self.telegram, "send_after", None)
         if send_after is None:
             self.telegram.send(chat, message)
             self.store.setting(chat, last_error=message)
             self._pending_alerts.discard(key)
         else:
-            send_after(chat, message, mark_delivered)
+            send_after(chat, message, mark_delivered, mark_failed)
 
     async def _reservation_loop(self, bot: Bot) -> None:
         while True:
             try:
                 active_chats = self.store.active_users()
             except Exception as exc:
-                LOG.error(
-                    "Could not list active users (%s); retrying next cycle",
-                    type(exc).__name__,
-                )
+                _log_handler_error("listing active users", exc)
                 active_chats = []
             for chat in active_chats:
-                async with self._action_lock:
-                    try:
-                        user = self.store.user(chat)
-                        eligible = (
-                            not user["paused"]
-                            and user["username"] is not None
-                            and user["password"] is not None
-                            and chat not in self.pending
-                        )
-                        if eligible:
-                            self.check_user(chat)
-                    except Exception as exc:
-                        LOG.error(
-                            "Unexpected check failure for chat %s: %s",
-                            chat,
-                            type(exc).__name__,
-                        )
-                    await self.telegram.flush(bot)
-            async with self._action_lock:
+                try:
+                    user = self.store.user(chat)
+                    eligible = (
+                        not user["paused"]
+                        and user["username"] is not None
+                        and user["password"] is not None
+                        and chat not in self.pending
+                    )
+                    if eligible:
+                        await self.check_user_async(chat)
+                except Exception as exc:
+                    _log_handler_error(
+                        f"reservation check for chat {chat}", exc
+                    )
                 await self.telegram.flush(bot)
+            await self.telegram.flush(bot)
             await asyncio.sleep(self.retry_seconds)
+
+    async def _process_message(self, message: Message, bot: Bot) -> None:
+        chat = message.chat.id
+        text = message.text.strip() if message.text else ""
+        command = _command_name(text)
+        needs_account_lock = (
+            self.stage.get(chat) in ("username", "password", "otp")
+            and command not in BOT_COMMANDS
+        ) or command in ("/account", "/cancel", "/forget")
+
+        if needs_account_lock:
+            async with self._chat_lock(self._account_locks, chat):
+                stage = self.stage.get(chat)
+                if (
+                    stage
+                    in (
+                        "username",
+                        "password",
+                        "otp",
+                    )
+                    and command not in BOT_COMMANDS
+                ):
+                    await self.telegram.delete_before_handling(
+                        bot, chat, message.message_id
+                    )
+                handled = await self.handle_message_async(message)
+                if not handled:
+                    self.handle_message(message)
+            return
+
+        handled = await self.handle_message_async(message)
+        if not handled:
+            self.handle_message(message)
 
     async def run(self) -> None:
         bot = Bot(self.telegram.token)
@@ -1060,52 +1453,35 @@ class ReservationBot:
         async def on_message(message: Message, bot: Bot) -> None:
             if message.chat.type != "private":
                 return
-            async with self._action_lock:
-                text = message.text.strip() if message.text else ""
-                if self.stage.get(message.chat.id) in (
-                    "username",
-                    "password",
-                    "otp",
-                ) and not text.startswith("/cancel"):
-                    await self.telegram.delete_before_handling(
-                        bot, message.chat.id, message.message_id
-                    )
-                try:
-                    self.handle_message(message)
-                except Exception as exc:
-                    LOG.error(
-                        "Failed to process message %s: %s",
-                        message.message_id,
-                        type(exc).__name__,
-                    )
-                    self.telegram.send(
-                        message.chat.id,
-                        "Command failed. Please try again later.",
-                    )
-                await self.telegram.flush(bot)
+            try:
+                await self._process_message(message, bot)
+            except Exception as exc:
+                _log_handler_error(
+                    f"processing message {message.message_id}", exc
+                )
+                self.telegram.send(
+                    message.chat.id,
+                    "Command failed. Please try again later.",
+                )
+            await self.telegram.flush(bot)
 
         @dispatcher.callback_query()
         async def on_callback(query: CallbackQuery, bot: Bot) -> None:
             if query.message is None or query.message.chat.type != "private":
                 return
-            async with self._action_lock:
-                try:
-                    await self.telegram.answer_before_handling(bot, query.id)
-                    self.handle_callback(query)
-                except Exception as exc:
-                    LOG.error(
-                        "Failed to process callback %s: %s",
-                        query.id,
-                        type(exc).__name__,
-                    )
-                await self.telegram.flush(bot)
+            try:
+                await self.telegram.answer_before_handling(bot, query.id)
+                self.handle_callback(query)
+            except Exception as exc:
+                _log_handler_error(f"processing callback {query.id}", exc)
+            await self.telegram.flush(bot)
 
         reservation_task = asyncio.create_task(self._reservation_loop(bot))
         try:
             await dispatcher.start_polling(
                 bot,
                 allowed_updates=dispatcher.resolve_used_update_types(),
-                handle_as_tasks=False,
+                handle_as_tasks=True,
                 close_bot_session=False,
             )
         finally:
@@ -1118,15 +1494,29 @@ class ReservationBot:
                 await bot.session.close()
 
 
+def _configured_log_level(value: str) -> int:
+    level = logging.getLevelName(value.strip().upper())
+    if not isinstance(level, int):
+        raise ValueError(
+            "FOOD_BOT_LOG_LEVEL must be DEBUG, INFO, WARNING, ERROR, "
+            "CRITICAL, or NOTSET"
+        )
+    return level
+
+
 def main() -> None:
     logging.basicConfig(
-        level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s"
+        level=_configured_log_level(os.getenv("FOOD_BOT_LOG_LEVEL", "INFO")),
+        format="%(asctime)s %(levelname)s %(name)s %(message)s",
     )
     token = os.environ["FOOD_BOT_TOKEN"]
     key = os.environ["FOOD_BOT_ENCRYPTION_KEY"]
     interval = int(os.getenv("FOOD_BOT_RETRY_SECONDS", "600"))
     if interval < 60:
         raise ValueError("retry interval must be at least 60 seconds")
+    LOG.info(
+        "Starting bot with reservation retry interval %s seconds", interval
+    )
     store = BotStore(os.getenv("FOOD_BOT_DB", "food-bot.sqlite3"), key)
     asyncio.run(ReservationBot(store, AiogramTelegram(token), interval).run())
 

@@ -15,6 +15,7 @@ services:
       FOOD_BOT_TOKEN: ${FOOD_BOT_TOKEN:?Set FOOD_BOT_TOKEN in .env}
       FOOD_BOT_ENCRYPTION_KEY: ${FOOD_BOT_ENCRYPTION_KEY:?Set FOOD_BOT_ENCRYPTION_KEY in .env}
       FOOD_BOT_RETRY_SECONDS: ${FOOD_BOT_RETRY_SECONDS:-600}
+      FOOD_BOT_LOG_LEVEL: ${FOOD_BOT_LOG_LEVEL:-INFO}
       FOOD_BOT_DB: /data/food-bot.sqlite3
     volumes:
       - bot_data:/data
