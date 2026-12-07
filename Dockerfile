@@ -11,7 +11,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 WORKDIR /app
 
 COPY pyproject.toml uv.lock ./
-COPY food_reserver ./food_reserver
+COPY src ./src
 
 RUN uv sync --locked --no-dev --no-editable --no-cache \
     && groupadd --system --gid 10001 bot \

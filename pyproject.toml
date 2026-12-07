@@ -13,4 +13,5 @@ dependencies = ["requests>=2.28", "cryptography>=41", "aiogram>=3,<4"]
 food-reserver-bot = "food_reserver.bot:main"
 
 [tool.setuptools.packages.find]
+where = ["src"]
 include = ["food_reserver*"]
